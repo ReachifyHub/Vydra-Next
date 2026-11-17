@@ -1,15 +1,21 @@
 package io.github.artcraftandroid.filmcraft.ui
 
+import android.Manifest
 import android.app.Application
 import android.content.ContentValues
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.artcraftandroid.filmcraft.FilmcraftApplication
@@ -46,7 +52,7 @@ data class PickRequest(val kind: PickKind, val onPicked: (List<Uri>) -> Unit)
 sealed interface ExportPhase {
     data object Settings : ExportPhase
     data class Running(val progress: Float) : ExportPhase
-    data class Done(val uri: Uri, val path: String) : ExportPhase
+    data class Done(val uri: Uri, val path: String, val savedToGallery: Boolean = true) : ExportPhase
     data class Failed(val message: String) : ExportPhase
 }
 
@@ -85,7 +91,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
     val messages = Channel<String>(Channel.BUFFERED)
     val pickRequests = Channel<PickRequest>(Channel.BUFFERED)
     val micRequests = Channel<() -> Unit>(Channel.BUFFERED)
+    val storageRequests = Channel<() -> Unit>(Channel.BUFFERED)
     val shareRequests = Channel<Uri>(Channel.BUFFERED)
+    private var askedLegacyStorage = false
 
     val appVersion: String = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull() ?: ""
 
@@ -194,12 +202,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     if (rot == 90 || rot == 270) w = h.also { h = w }
                 }
             } else {
-                MediaMetadataRetriever().use { r ->
+                val r = MediaMetadataRetriever()
+                try {
                     r.setDataSource(ctx, uri)
                     w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                     h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
                     val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                     if (rot == 90 || rot == 270) w = h.also { h = w }
+                } finally {
+                    runCatching { r.release() }
                 }
             }
         }
@@ -270,6 +281,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
     fun exportPlan() = runCatching { editor?.engine?.session?.exportPlan(exportSettings) }.getOrNull()
 
     fun startExport() {
+        val ctx = getApplication<Application>()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            !askedLegacyStorage &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            storageRequests.trySend {
+                askedLegacyStorage = true
+                runExport()
+            }
+            return
+        }
+        runExport()
+    }
+
+    private fun runExport() {
         val ed = editor ?: return
         val plan = exportPlan()
         val ctx = getApplication<Application>()
@@ -295,8 +321,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                             out.delete()
                             exportPhase = if (st.error == "cancelled") ExportPhase.Settings else ExportPhase.Failed(st.error ?: "The export failed.")
                         } else {
-                            val uri = withContext(Dispatchers.IO) { saveToMovies(out, name) }
-                            exportPhase = ExportPhase.Done(uri, out.absolutePath)
+                            val (uri, savedToGallery) = withContext(Dispatchers.IO) { saveToMovies(out, name) }
+                            exportPhase = ExportPhase.Done(uri, out.absolutePath, savedToGallery)
                         }
                         break
                     }
@@ -323,9 +349,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         exportPhase = ExportPhase.Settings
     }
 
-    /** Copy the finished video into the phone's Movies folder; returns its address there. */
-    private fun saveToMovies(file: File, name: String): Uri {
-        val resolver = getApplication<Application>().contentResolver
+    /** Copy the finished video into the phone's Movies folder; returns its address and whether it is in public Movies. */
+    private fun saveToMovies(file: File, name: String): Pair<Uri, Boolean> {
+        val ctx = getApplication<Application>()
+        val resolver = ctx.contentResolver
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val hasWrite = ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            if (hasWrite) {
+                @Suppress("DEPRECATION")
+                val publicMovies = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES).apply { mkdirs() }
+                val dest = Projects.uniqueFile(publicMovies, "$name.mp4")
+                file.inputStream().use { input -> dest.outputStream().use { output -> input.copyTo(output) } }
+                val nowSec = System.currentTimeMillis() / 1000L
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.TITLE, name)
+                    put(MediaStore.Video.Media.DISPLAY_NAME, dest.name)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    @Suppress("DEPRECATION")
+                    put(MediaStore.Video.Media.DATA, dest.absolutePath)
+                    put(MediaStore.Video.Media.SIZE, dest.length())
+                    put(MediaStore.Video.Media.DATE_ADDED, nowSec)
+                    put(MediaStore.Video.Media.DATE_MODIFIED, nowSec)
+                }
+                val mediaUri = runCatching { resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) }.getOrNull()
+                MediaScannerConnection.scanFile(ctx, arrayOf(dest.absolutePath), arrayOf("video/mp4"), null)
+                val shareUri = mediaUri ?: FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", dest)
+                return shareUri to true
+            }
+            val moviesDir = ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES)?.apply { mkdirs() } ?: file.parentFile!!
+            val dest = Projects.uniqueFile(moviesDir, "$name.mp4")
+            file.inputStream().use { input -> dest.outputStream().use { output -> input.copyTo(output) } }
+            return FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", dest) to false
+        }
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, "$name.mp4")
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -340,7 +395,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
             resolver.delete(uri, null, null)
             throw e
         }
-        return uri
+        return uri to true
     }
 
     /** Files another app opened or shared with FilmCraft: into the open project, else a new one. */

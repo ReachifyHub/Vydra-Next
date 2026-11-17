@@ -3,6 +3,7 @@ package io.github.artcraftandroid.filmcraft.ui.editor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.os.Build
 import android.util.LruCache
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -80,7 +81,15 @@ class MediaCache(private val engine: Engine, private val scope: CoroutineScope) 
             val (dw, dh) = if (rot == 90 || rot == 270) h to w else w to h
             if (dw > 0 && dh > 0) {
                 val k = height.toFloat() / dh
-                r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, (dw * k).toInt().coerceAtLeast(1), height.coerceAtLeast(1))
+                val tw = (dw * k).toInt().coerceAtLeast(1)
+                val th = height.coerceAtLeast(1)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, tw, th)
+                } else {
+                    r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { full ->
+                        Bitmap.createScaledBitmap(full, tw, th, true).also { if (it !== full) full.recycle() }
+                    }
+                }
             } else {
                 r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             }

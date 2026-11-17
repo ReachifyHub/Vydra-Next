@@ -6,6 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.os.Build
 import android.util.LruCache
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
@@ -109,8 +110,18 @@ object RenderCaches {
                 val scale = (bucketSide.toFloat() / maxOf(dw, dh)).coerceAtMost(1f)
                 val tw = (dw * scale).roundToInt().coerceAtLeast(1)
                 val th = (dh * scale).roundToInt().coerceAtLeast(1)
-                runCatching { r.getScaledFrameAtTime(us, opt, tw, th) }.getOrNull()
-                    ?: r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    runCatching { r.getScaledFrameAtTime(us, opt, tw, th) }.getOrNull()
+                        ?: r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } else {
+                    r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { full ->
+                        if (scale < 1f) {
+                            Bitmap.createScaledBitmap(full, tw, th, true).also { if (it !== full) full.recycle() }
+                        } else {
+                            full
+                        }
+                    }
+                }
             } else {
                 r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             }

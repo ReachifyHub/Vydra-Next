@@ -3,10 +3,14 @@ package io.github.artcraftandroid.filmcraft.engine
 import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
@@ -182,16 +186,37 @@ class Projects(private val context: Context) {
     }
 
     private fun decodeStill(resolver: ContentResolver, uri: Uri): Bitmap {
-        val src = ImageDecoder.createSource(resolver, uri)
-        return ImageDecoder.decodeBitmap(src) { d, info, _ ->
-            val w = info.size.width
-            val h = info.size.height
-            val long = maxOf(w, h)
-            if (long > MAX_STILL) {
-                val k = MAX_STILL.toFloat() / long
-                d.setTargetSize((w * k).toInt().coerceAtLeast(1), (h * k).toInt().coerceAtLeast(1))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val src = ImageDecoder.createSource(resolver, uri)
+            return ImageDecoder.decodeBitmap(src) { d, info, _ ->
+                val w = info.size.width
+                val h = info.size.height
+                val long = maxOf(w, h)
+                if (long > MAX_STILL) {
+                    val k = MAX_STILL.toFloat() / long
+                    d.setTargetSize((w * k).toInt().coerceAtLeast(1), (h * k).toInt().coerceAtLeast(1))
+                }
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             }
-            d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        val long = maxOf(bounds.outWidth, bounds.outHeight)
+        while (long / (sample * 2) >= MAX_STILL) sample *= 2
+        val rot = resolver.openInputStream(uri)?.use { ExifInterface(it).rotationDegrees } ?: 0
+        val decoded = resolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+        } ?: throw java.io.FileNotFoundException("The image could not be decoded.")
+        val currentLong = maxOf(decoded.width, decoded.height)
+        val scale = if (currentLong > MAX_STILL) MAX_STILL.toFloat() / currentLong else 1f
+        if (rot == 0 && scale >= 1f) return decoded
+        val matrix = Matrix().apply {
+            if (scale < 1f) postScale(scale, scale)
+            if (rot != 0) postRotate(rot.toFloat())
+        }
+        return Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also {
+            if (it !== decoded) decoded.recycle()
         }
     }
 

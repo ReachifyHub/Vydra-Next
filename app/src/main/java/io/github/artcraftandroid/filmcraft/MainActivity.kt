@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -30,6 +31,7 @@ class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
     private var pending: PickRequest? = null
     private var micGranted: (() -> Unit)? = null
+    private var storageResult: (() -> Unit)? = null
 
     private val pickVisual = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(100)) { deliver(it) }
     private val pickOneVisual = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { deliver(listOfNotNull(it)) }
@@ -39,15 +41,24 @@ class MainActivity : ComponentActivity() {
         micGranted = null
         if (ok) run?.invoke() else vm.tell("FilmCraft needs the microphone to record a voice-over. You can allow it in Settings.")
     }
+    private val writeStorage = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        val run = storageResult
+        storageResult = null
+        if (!ok) vm.tell("Storage permission wasn't allowed — tap Share after export to save your video.")
+        run?.invoke()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // always dark: light bar icons, the screens paint their own bands
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         super.onCreate(savedInstanceState)
-        window.isNavigationBarContrastEnforced = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
         setContent { FilmcraftTheme { AppRoot(vm) } }
         lifecycleScope.launch { for (r in vm.pickRequests) launchPicker(r) }
         lifecycleScope.launch { for (r in vm.micRequests) askMicrophone(r) }
+        lifecycleScope.launch { for (r in vm.storageRequests) askLegacyStorage(r) }
         lifecycleScope.launch {
             for (uri in vm.shareRequests) {
                 val send = Intent(Intent.ACTION_SEND).setType("video/mp4").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -104,6 +115,17 @@ class MainActivity : ComponentActivity() {
         }
         micGranted = onGranted
         mic.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    private fun askLegacyStorage(onReady: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        ) {
+            onReady()
+            return
+        }
+        storageResult = onReady
+        writeStorage.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
     }
 
     /** Videos and pictures other apps open with or share to FilmCraft: a new project from them. */

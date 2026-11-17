@@ -134,7 +134,12 @@ fun ExportScreen(vm: AppViewModel) {
                         Text("Keep FilmCraft open until your video is ready.", style = FcType.BodySmall, color = Fc.Detail, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
                     }
                     is ExportPhase.Done -> {
-                        Text("Saved to your phone's Movies folder.", style = FcType.BodySmall, color = Fc.Detail, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                        val savedText = if (phase.savedToGallery) {
+                            "Saved to your phone's Movies folder."
+                        } else {
+                            "Video ready — tap Share to save or send it."
+                        }
+                        Text(savedText, style = FcType.BodySmall, color = Fc.Detail, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
                         PrimaryButton("Share", { vm.share(phase.uri) }, tag = "export_share_button")
                     }
                     is ExportPhase.Failed -> {
