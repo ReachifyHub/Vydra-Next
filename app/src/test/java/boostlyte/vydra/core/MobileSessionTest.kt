@@ -78,4 +78,40 @@ class MobileSessionTest {
         assertTrue(audio.pcm.isNotEmpty())
         assertNull(s.undo()?.let { null }) // verify undo exists without throwing
     }
+
+    @Test
+    fun addWavAudioAdvancesDurationAndSafeNamePreservesExtension() {
+        val longName = "screen_recording_" + "x".repeat(90) + ".mp4"
+        val safe = boostlyte.vydra.engine.Projects.safeName(longName)
+        assertTrue(safe.length <= 80)
+        assertTrue(safe.endsWith(".mp4"))
+
+        val tmpDir = kotlin.io.path.createTempDirectory("vydra-audio-test").toFile()
+        try {
+            val wav = File(tmpDir, "tone.wav")
+            val sampleRate = 48_000
+            val frames = sampleRate // 1 second
+            val dataSize = frames * 2
+            val bb = java.nio.ByteBuffer.allocate(44 + dataSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            bb.put("RIFF".toByteArray()).putInt(36 + dataSize).put("WAVE".toByteArray()).put("fmt ".toByteArray())
+            bb.putInt(16).putShort(1).putShort(1).putInt(sampleRate).putInt(sampleRate * 2).putShort(2).putShort(16)
+            bb.put("data".toByteArray()).putInt(dataSize)
+            for (i in 0 until frames) bb.putShort(((i % 100) * 100).toShort())
+            wav.writeBytes(bb.array())
+
+            val s = MobileSession()
+            s.start(tmpDir.absolutePath)
+            s.newProject("AudioOnly", 1080u, 1920u, 30u)
+            val ids = s.addAudio(listOf(wav.absolutePath))
+            assertEquals(1, ids.size)
+            val tl = s.timeline()
+            assertTrue(tl.duration >= TPS - (TPS / 30))
+            val r = s.renderer()
+            val mixed = r.mix(0L, 1024u)
+            assertEquals(1024 * 8, mixed.size)
+            assertTrue(mixed.any { it.toInt() != 0 })
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

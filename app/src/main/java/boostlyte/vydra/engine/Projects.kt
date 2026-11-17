@@ -231,7 +231,17 @@ class Projects(private val context: Context) {
             return n ?: uri.lastPathSegment?.substringAfterLast('/') ?: "media"
         }
 
-        fun safeName(name: String): String = name.replace(Regex("[^A-Za-z0-9._ -]"), "_").trim().ifBlank { "media" }.take(80)
+        fun safeName(name: String): String {
+            val clean = name.replace(Regex("[^A-Za-z0-9._ -]"), "_").trim().ifBlank { "media" }
+            if (clean.length <= 80) return clean
+            val dot = clean.lastIndexOf('.')
+            return if (dot > 0 && clean.length - dot <= 10) {
+                val ext = clean.substring(dot)
+                clean.substring(0, (80 - ext.length).coerceAtLeast(1)) + ext
+            } else {
+                clean.take(80)
+            }
+        }
 
         fun uniqueFile(dir: File, name: String): File {
             var f = File(dir, name)

@@ -16,11 +16,18 @@ import java.nio.ByteOrder
 class Player {
     @Volatile private var track: AudioTrack? = null
     @Volatile private var running = false
+    @Volatile private var firstBlockWritten = false
+    @Volatile private var audioFailed = false
+    @Volatile private var clockAnchorMs = 0L
+    @Volatile private var clockAnchorTick = 0L
+    @Volatile private var lastHead = 0L
+    @Volatile private var lastHeadAdvanceMs = 0L
+    @Volatile private var lastKnownTick = 0L
+
     private var writer: Thread? = null
     private var startTick = 0L
     private var endTick = 0L
     private var rate = 48_000
-    private var startedAt = 0L
 
     val isPlaying: Boolean get() = running
 
@@ -30,54 +37,149 @@ class Player {
         rate = r.sampleRate().toInt().coerceIn(8000, 192_000)
         startTick = from
         endTick = to
-        val bytesPerFrame = 8
-        val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
-        val size = maxOf(min, rate / 4 * bytesPerFrame)
-        val t = runCatching {
-            AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
-                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-                .setBufferSizeInBytes(size)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-        }.getOrNull()
+        lastKnownTick = from
+        clockAnchorTick = from
+        lastHead = 0L
+        firstBlockWritten = false
+        audioFailed = false
+
+        var usePcm16 = false
+        var t = buildTrack(rate, pcm16 = false)
+        if (t == null) {
+            t = buildTrack(rate, pcm16 = true)
+            usePcm16 = t != null
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        clockAnchorMs = now
+        lastHeadAdvanceMs = now
         running = true
-        startedAt = SystemClock.elapsedRealtime()
         track = t
-        if (t == null) return
+        if (t == null) {
+            firstBlockWritten = true
+            return
+        }
+
         val ticksPerSample = TPS / rate
         val startSample = from / ticksPerSample
         val endSample = to / ticksPerSample
         val block = 2048
         writer = Thread({
             var cursor = startSample
-            runCatching { t.play() }
+            var startedPlay = false
             while (running && cursor < endSample) {
                 val n = minOf(block.toLong(), endSample - cursor).toInt()
-                val pcm = runCatching { r.mix(cursor, n.toUInt()) }.getOrElse { ByteArray(n * bytesPerFrame) }
-                val buf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+                val rawFloatBytes = runCatching { r.mix(cursor, n.toUInt()) }.getOrElse { ByteArray(n * 8) }
+                if (!running) break
+
+                val outBytes = if (usePcm16) floatBytesToPcm16Bytes(rawFloatBytes) else rawFloatBytes
+                if (!startedPlay) {
+                    val playOk = runCatching { t.play(); true }.getOrDefault(false)
+                    val startNow = SystemClock.elapsedRealtime()
+                    clockAnchorMs = startNow
+                    lastHeadAdvanceMs = startNow
+                    firstBlockWritten = true
+                    if (!playOk) {
+                        audioFailed = true
+                        break
+                    }
+                    startedPlay = true
+                }
+
+                val buf = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
                 var off = 0
-                while (running && off < pcm.size) {
+                while (running && off < outBytes.size) {
                     buf.position(off)
-                    val w = t.write(buf, pcm.size - off, AudioTrack.WRITE_BLOCKING)
-                    if (w <= 0) break
+                    val w = t.write(buf, outBytes.size - off, AudioTrack.WRITE_BLOCKING)
+                    if (w < 0) {
+                        clockAnchorTick = lastKnownTick
+                        clockAnchorMs = SystemClock.elapsedRealtime()
+                        audioFailed = true
+                        return@Thread
+                    }
+                    if (w == 0) break
                     off += w
                 }
                 cursor += n
             }
+            if (!startedPlay && running) {
+                clockAnchorMs = SystemClock.elapsedRealtime()
+                firstBlockWritten = true
+                audioFailed = true
+            }
         }, "vydra-audio").apply { priority = Thread.MAX_PRIORITY; start() }
     }
 
-    /** Where playback is now (ticks), from the speaker's position. */
+    private fun buildTrack(sampleRate: Int, pcm16: Boolean): AudioTrack? {
+        val encoding = if (pcm16) AudioFormat.ENCODING_PCM_16BIT else AudioFormat.ENCODING_PCM_FLOAT
+        val bytesPerFrame = if (pcm16) 4 else 8
+        val min = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_STEREO, encoding)
+        if (min <= 0) return null
+        val size = maxOf(min, sampleRate / 4 * bytesPerFrame)
+        val built = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(encoding)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build()
+                )
+                .setBufferSizeInBytes(size)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull() ?: return null
+        if (built.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { built.release() }
+            return null
+        }
+        return built
+    }
+
+    private fun floatBytesToPcm16Bytes(floatBytes: ByteArray): ByteArray {
+        val sampleCount = floatBytes.size / 4
+        val inBuf = ByteBuffer.wrap(floatBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val outBytes = ByteArray(sampleCount * 2)
+        val outBuf = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until sampleCount) {
+            val s = (inBuf.getFloat().coerceIn(-1f, 1f) * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+            outBuf.putShort(s)
+        }
+        return outBytes
+    }
+
+    /** Where playback is now (ticks), from the speaker's position with automatic wall-clock recovery. */
     fun position(): Long {
         val t = track
-        if (t == null) {
-            // no sound device: the wall clock
-            val us = (SystemClock.elapsedRealtime() - startedAt) * 1000L
-            return startTick + us * (TPS / 1_000_000L)
+        val now = SystemClock.elapsedRealtime()
+        if (t == null || audioFailed) {
+            val elapsedMs = (now - clockAnchorMs).coerceAtLeast(0L)
+            return clockAnchorTick + elapsedMs * (TPS / 1000L)
+        }
+        if (!firstBlockWritten) {
+            return startTick
         }
         val head = runCatching { t.playbackHeadPosition.toLong() and 0xffffffffL }.getOrDefault(0L)
-        return startTick + head * (TPS / rate)
+        if (head > lastHead) {
+            lastHead = head
+            lastHeadAdvanceMs = now
+            val pos = startTick + head * (TPS / rate)
+            lastKnownTick = pos
+            return pos
+        }
+        if (now - lastHeadAdvanceMs > 400L) {
+            clockAnchorTick = lastKnownTick
+            clockAnchorMs = now
+            audioFailed = true
+            return lastKnownTick
+        }
+        return lastKnownTick
     }
 
     val end: Long get() = endTick

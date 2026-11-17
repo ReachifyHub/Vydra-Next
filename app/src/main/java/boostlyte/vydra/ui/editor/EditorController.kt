@@ -352,11 +352,29 @@ class EditorController(
 
     /** Play from [from] to [to], then stop there, or go back to [back] if given. */
     private fun playRange(from: Long, to: Long, back: Long?) {
-        val r = renderer ?: return
-        stop()
+        val currentRenderer = renderer
+        if (currentRenderer == null) {
+            scope.launch {
+                newRenderer()
+                renderer?.let { startPlayback(it, from, to, back) }
+            }
+            return
+        }
+        startPlayback(currentRenderer, from, to, back)
+    }
+
+    private fun startPlayback(r: Renderer, from: Long, to: Long, back: Long?) {
+        if (playing) {
+            playing = false
+            playJob?.cancel()
+            playJob = null
+            player.stop()
+        }
         val end = to.coerceIn(0L, duration)
-        val start = from.coerceIn(0L, end)
-        if (end - start < frameTicks) return
+        var start = from.coerceIn(0L, end)
+        if (end - start < frameTicks) {
+            if (back == null && end > 0L) start = 0L else return
+        }
         playhead = start
         playing = true
         player.start(r, start, end)
@@ -407,7 +425,7 @@ class EditorController(
             val r = renderer ?: return@collect
             val side = if (req.draft && playing) (previewSide * 3 / 4).coerceAtLeast(160) else previewSide
             val frame = withContext(engine.preview) { runCatching { r.frame(req.time, side.toUInt(), req.draft, null) }.getOrNull() } ?: return@collect
-            val bmp = frame.intoBitmap(bitmaps[nextBitmap]) ?: return@collect
+            val bmp = runCatching { frame.intoBitmap(bitmaps[nextBitmap]) }.getOrNull() ?: return@collect
             bitmaps[nextBitmap] = bmp
             nextBitmap = 1 - nextBitmap
             picture = bmp.asImageBitmap()
@@ -442,13 +460,14 @@ class EditorController(
                         if (first) forgetHistory()
                     }
                     if (paths.size < uris.size) host.tell("Some files couldn't be added.")
+                    scope.launch(Dispatchers.IO) { boostlyte.vydra.core.RenderCaches.prewarmAudio(paths, 48_000) }
                 }
+                refresh()
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             } finally {
                 busy = null
             }
-            refresh()
         }
     }
 
@@ -461,12 +480,13 @@ class EditorController(
                 try {
                     val path = withContext(Dispatchers.IO) { projects.importUri(project, u).absolutePath }
                     engine.command { replace(c.id, path) }
+                    scope.launch(Dispatchers.IO) { boostlyte.vydra.core.RenderCaches.prewarmAudio(listOf(path), 48_000) }
+                    refresh()
                 } catch (e: Exception) {
                     host.tell(e.userMessage)
                 } finally {
                     busy = null
                 }
-                refresh()
             }
         }
     }
@@ -564,12 +584,12 @@ class EditorController(
             try {
                 val dir = project.mediaDir.apply { mkdirs() }.absolutePath
                 engine.command { if (clip == null) addSpeech(st, dir) else editSpeech(clip, st, dir) }
+                refresh()
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             } finally {
                 busy = null
             }
-            refresh()
         }
     }
 

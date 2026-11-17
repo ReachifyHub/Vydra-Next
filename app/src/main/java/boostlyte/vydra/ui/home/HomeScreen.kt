@@ -7,12 +7,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,8 +29,6 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -95,12 +95,21 @@ fun HomeScreen(vm: AppViewModel) {
             }
             if (vm.projectList.isNotEmpty()) {
                 Text("Your projects", style = FcType.Header, color = Fc.Title, modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp).testTag("home_your_projects_header"))
-                LazyRow(
-                    Modifier.fillMaxWidth().testTag("home_projects_list"),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    items(vm.projectList, key = { it.id }) { p -> ProjectCard(vm, p) }
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp).testTag("home_projects_list")) {
+                    val columns = (maxWidth / 116.dp).toInt().coerceIn(3, 6)
+                    val rows = remember(vm.projectList, columns) { vm.projectList.chunked(columns) }
+                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        for (row in rows) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                for (p in row) {
+                                    ProjectCard(vm, p, Modifier.weight(1f))
+                                }
+                                repeat(columns - row.size) {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
                 }
                 Spacer(Modifier.height(32.dp))
             }
@@ -189,38 +198,51 @@ fun cardDuration(ticks: Long): String {
 }
 
 @Composable
-private fun ProjectCard(vm: AppViewModel, p: ProjectEntry) {
+private fun ProjectCard(vm: AppViewModel, p: ProjectEntry, modifier: Modifier = Modifier) {
     var menu by remember { mutableStateOf(false) }
     val poster by produceState<ImageBitmap?>(null, p.id, p.opened) {
         value = withContext(Dispatchers.IO) { runCatching { BitmapFactory.decodeFile(p.poster.absolutePath)?.asImageBitmap() }.getOrNull() }
     }
-    Column(Modifier.width(100.dp)) {
+    Column(modifier) {
         Box(
             Modifier
-                .size(100.dp)
+                .fillMaxWidth()
+                .aspectRatio(1f)
                 .clip(RoundedCornerShape(12.dp))
                 .background(Fc.Raised)
                 .border(1.dp, Fc.Hairline, RoundedCornerShape(12.dp))
                 .clickable(role = Role.Button) { vm.openProject(p) }
                 .testTag("home_project_${p.id}"),
         ) {
-            poster?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+            val img = poster
+            if (img != null) {
+                Image(img, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            } else {
+                GlyphIcon(LucideIcons.Film.glyph(), Fc.Detail.copy(alpha = 0.55f), size = 26.dp, modifier = Modifier.align(Alignment.Center))
+            }
             Box(
                 Modifier.align(Alignment.TopEnd).padding(6.dp).clip(CircleShape).background(Fc.Layer1.copy(alpha = 0.7f)).padding(horizontal = 6.dp, vertical = 1.dp),
             ) {
                 Text(cardDuration(p.duration), style = FcType.Badge, color = Fc.Title)
             }
-            Box(Modifier.align(Alignment.BottomEnd).padding(4.dp)) {
+            Box(Modifier.align(Alignment.BottomEnd)) {
                 Box(
                     Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .background(Fc.Layer1.copy(alpha = 0.7f))
+                        .size(48.dp)
                         .clickable(role = Role.Button) { menu = true }
                         .semantics { contentDescription = "More options" },
-                    contentAlignment = Alignment.Center,
+                    contentAlignment = Alignment.BottomEnd,
                 ) {
-                    GlyphIcon(LucideIcons.Ellipsis.glyph(), Fc.Title, size = 18.dp)
+                    Box(
+                        Modifier
+                            .padding(4.dp)
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(Fc.Layer1.copy(alpha = 0.7f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        GlyphIcon(LucideIcons.Ellipsis.glyph(), Fc.Title, size = 18.dp)
+                    }
                 }
                 DropdownMenu(menu, { menu = false }, containerColor = Fc.Panel, shape = RoundedCornerShape(12.dp)) {
                     DropdownMenuItem(text = { Text("Rename", style = FcType.Label, color = Fc.Body) }, leadingIcon = { GlyphIcon(LucideIcons.Pencil.glyph(), Fc.Icon, size = 20.dp) }, onClick = { menu = false; vm.renaming = p })

@@ -140,6 +140,12 @@ object RenderCaches {
         return decoded
     }
 
+    fun prewarmAudio(paths: List<String>, targetRate: Int) {
+        for (p in paths) {
+            if (p.isNotEmpty()) getAudio(p, targetRate)
+        }
+    }
+
     fun invalidatePath(path: String) {
         decodedAudio.keys.filter { it.startsWith("$path@") }.forEach { decodedAudio.remove(it) }
     }
@@ -171,6 +177,11 @@ object MediaProber {
             readWavInfo(f)?.let { return it }
         }
 
+        var fallbackHasVideo = false
+        var fallbackHasAudio = false
+        var fallbackDurTicks = 0L
+        var fallbackW = 0
+        var fallbackH = 0
         val r = MediaMetadataRetriever()
         try {
             r.setDataSource(path)
@@ -183,16 +194,46 @@ object MediaProber {
             val (w, h) = if (rot == 90 || rot == 270) hRaw to wRaw else wRaw to hRaw
             val durTicks = ((durMs.toDouble() / 1000.0) * TPS).toLong().coerceAtLeast(0L)
 
-            if (hasVideo || (w > 0 && h > 0)) {
-                return ProbedMedia(MediaKind.VIDEO, name, path, durTicks, w, h, hasAudio)
-            }
-            if (hasAudio || ext in audioExt) {
-                return ProbedMedia(MediaKind.AUDIO, name, path, durTicks, 0, 0, true)
-            }
+            fallbackHasVideo = hasVideo || (w > 0 && h > 0)
+            fallbackHasAudio = hasAudio
+            fallbackDurTicks = durTicks
+            fallbackW = w
+            fallbackH = h
         } catch (_: Exception) {
-            // Try image decode fallback
+            // Try MediaExtractor and image decode fallback
         } finally {
             runCatching { r.release() }
+        }
+
+        if ((!fallbackHasVideo && !fallbackHasAudio) || fallbackDurTicks <= 0L) {
+            val ex = MediaExtractor()
+            try {
+                ex.setDataSource(path)
+                for (i in 0 until ex.trackCount) {
+                    val fmt = ex.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                    val durUs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) fmt.getLong(MediaFormat.KEY_DURATION) else 0L
+                    val ticks = ((durUs.toDouble() / 1_000_000.0) * TPS).toLong().coerceAtLeast(0L)
+                    if (ticks > fallbackDurTicks) fallbackDurTicks = ticks
+                    if (mime.startsWith("video/")) {
+                        fallbackHasVideo = true
+                        if (fallbackW <= 0 && fmt.containsKey(MediaFormat.KEY_WIDTH)) fallbackW = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                        if (fallbackH <= 0 && fmt.containsKey(MediaFormat.KEY_HEIGHT)) fallbackH = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    } else if (mime.startsWith("audio/")) {
+                        fallbackHasAudio = true
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                runCatching { ex.release() }
+            }
+        }
+
+        if (fallbackHasVideo || (fallbackW > 0 && fallbackH > 0)) {
+            return ProbedMedia(MediaKind.VIDEO, name, path, fallbackDurTicks, fallbackW, fallbackH, fallbackHasAudio)
+        }
+        if (fallbackHasAudio || ext in audioExt) {
+            return ProbedMedia(MediaKind.AUDIO, name, path, fallbackDurTicks, 0, 0, true)
         }
 
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -240,8 +281,8 @@ private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
         if (trackIndex < 0 || format == null) return null
         extractor.selectTrack(trackIndex)
         val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
-        val srcRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        val srcChannels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+        var srcRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else targetRate
+        var srcChannels = (if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2).coerceIn(1, 8)
         val codec = MediaCodec.createDecoderByType(mime)
         codec.configure(format, null, null, 0)
         codec.start()
@@ -250,6 +291,8 @@ private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
         var totalFloats = 0
         var inputDone = false
         var outputDone = false
+        var idleAfterEos = 0
+        var totalIdle = 0
         val info = MediaCodec.BufferInfo()
         var pcmEncoding = android.media.AudioFormat.ENCODING_PCM_16BIT
 
@@ -276,8 +319,18 @@ private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
                         if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                             pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                         }
+                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        }
+                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                        }
+                        idleAfterEos = 0
+                        totalIdle = 0
                     }
                     outIdx >= 0 -> {
+                        idleAfterEos = 0
+                        totalIdle = 0
                         val outBuf = codec.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size > 0) {
                             outBuf.position(info.offset)
@@ -289,6 +342,15 @@ private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
                         codec.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
                         if (totalFloats > targetRate * 2 * 600) outputDone = true // safety cap ~10 min
+                    }
+                    else -> {
+                        totalIdle++
+                        if (inputDone) {
+                            idleAfterEos++
+                            if (idleAfterEos > 150) outputDone = true
+                        } else if (totalIdle > 500) {
+                            outputDone = true
+                        }
                     }
                 }
             }
