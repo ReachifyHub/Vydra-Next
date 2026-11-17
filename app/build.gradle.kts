@@ -9,10 +9,10 @@ android {
 
     defaultConfig {
         applicationId = "com.aistudio.filmcraft.kmqzvx"
-        minSdk = 29
+        minSdk = 26
         targetSdk = 36
-        versionCode = 2010
-        versionName = "0.0.2-beta"
+        versionCode = 1
+        versionName = "0.0.1-beta"
     }
 
     buildTypes {
