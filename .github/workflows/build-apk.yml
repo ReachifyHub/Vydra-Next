@@ -43,14 +43,14 @@ jobs:
       - name: Prepare APK artifact
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/FilmCraft-debug.apk
-          echo "### FilmCraft Debug APK" >> "$GITHUB_STEP_SUMMARY"
-          echo "Download the \`FilmCraft-debug-apk\` artifact below and install \`FilmCraft-debug.apk\` on your Android phone (Android 8.0+)." >> "$GITHUB_STEP_SUMMARY"
+          cp app/build/outputs/apk/debug/app-debug.apk dist/Vydra-debug.apk
+          echo "### Vydra Debug APK" >> "$GITHUB_STEP_SUMMARY"
+          echo "Download the \`Vydra-debug-apk\` artifact below and install \`Vydra-debug.apk\` on your Android phone (Android 8.0+)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FilmCraft-debug-apk
-          path: dist/FilmCraft-debug.apk
+          name: Vydra-debug-apk
+          path: dist/Vydra-debug.apk
           if-no-files-found: error
           retention-days: 30

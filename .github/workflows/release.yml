@@ -59,7 +59,7 @@ jobs:
         run: |
           gradle :app:assembleRelease --no-daemon
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp app/build/outputs/apk/release/app-release-unsigned.apk "$GITHUB_WORKSPACE/dist/filmcraft-android-$VERSION.apk"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$GITHUB_WORKSPACE/dist/vydra-android-$VERSION.apk"
 
       - name: Sign APK
         if: env.FILMCRAFT_KEYSTORE != ''

@@ -9,14 +9,14 @@
         android:maxSdkVersion="28" />
 
     <application
-        android:name=".FilmcraftApplication"
+        android:name=".VydraApplication"
         android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.FilmCraft">
+        android:theme="@style/Theme.Vydra">
 
         <activity
             android:name=".MainActivity"
@@ -47,7 +47,7 @@
             </intent-filter>
         </activity>
 
-        <!-- FilmCraft's files handed to other apps (share) -->
+        <!-- Vydra's files handed to other apps (share) -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"

@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/filmcraft_icon_fg_1794945132773"
+        android:drawable="@drawable/vydra_icon_fg"
         android:gravity="center" />
 </layer-list>

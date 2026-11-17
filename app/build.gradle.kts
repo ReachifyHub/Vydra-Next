@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "io.github.artcraftandroid.filmcraft"
+    namespace = "boostlyte.vydra"
     compileSdk = 36
 
     defaultConfig {

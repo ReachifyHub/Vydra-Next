@@ -1,1 +1,1 @@
--keep class io.github.artcraftandroid.filmcraft.core.** { *; }
+-keep class boostlyte.vydra.core.** { *; }

@@ -21,5 +21,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "FilmCraft"
+rootProject.name = "Vydra"
 include(":app")
