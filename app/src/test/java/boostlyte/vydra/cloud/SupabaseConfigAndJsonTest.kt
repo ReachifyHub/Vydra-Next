@@ -92,5 +92,91 @@ class SupabaseConfigAndJsonTest {
             "Invalid login credentials",
             SupabaseService.parseErrorMessage("""{"error_description":"Invalid login credentials"}""", 400),
         )
+        assertEquals(
+            "Insufficient credits",
+            SupabaseService.parseErrorMessage("""{"message":"Insufficient credits"}""", 402),
+        )
+    }
+
+    @Test
+    fun creditsParsingAndFormattingWork() {
+        assertEquals(500_000L, SupabaseService.parseCreditsRemainingJson("""[{"transcription_credits_remaining":500000}]"""))
+        assertEquals(0L, SupabaseService.parseCreditsRemainingJson("""[{"transcription_credits_remaining":0}]"""))
+        assertEquals(12_345L, SupabaseService.parseCreditsRemainingJson("""{"credits_remaining":12345}"""))
+        assertEquals(null, SupabaseService.parseCreditsRemainingJson("""[]"""))
+        assertEquals("500,000", SupabaseService.formatCredits(500_000L))
+        assertEquals("5,000", SupabaseService.formatCredits(5_000L))
+    }
+
+    @Test
+    fun voiceCatalogParsingFiltersActiveAndBuildsStorageUrls() {
+        val json = """
+            [
+              {"id":"af_heart","display_name":"Heart","active":true,"sample_path":"af_heart.mp3"},
+              {"id":"am_adam","display_name":"Adam","active":true,"sample_path":null},
+              {"id":"old_voice","display_name":"Legacy","active":false,"sample_path":"old.mp3"}
+            ]
+        """.trimIndent()
+        val parsed = SupabaseService.parseVoiceCatalogJson(json)
+        assertEquals(2, parsed.size)
+        assertEquals("af_heart", parsed[0].id)
+        assertEquals("Heart", parsed[0].displayName)
+        assertEquals("af_heart.mp3", parsed[0].samplePath)
+        assertEquals("am_adam", parsed[1].id)
+        assertEquals("Adam", parsed[1].displayName)
+        assertEquals(null, parsed[1].samplePath)
+
+        assertEquals(
+            "https://rqnbumhburadomrdmzhp.supabase.co/storage/v1/object/public/voice-samples/af_heart.mp3",
+            SupabaseService.buildVoiceSampleUrl("https://rqnbumhburadomrdmzhp.supabase.co/", "af_heart.mp3"),
+        )
+        assertEquals(
+            "https://rqnbumhburadomrdmzhp.supabase.co/storage/v1/object/authenticated/voice-samples/kokoro/af_heart.wav",
+            SupabaseService.buildVoiceSampleUrl(
+                "https://rqnbumhburadomrdmzhp.supabase.co",
+                "voice-samples/kokoro/af_heart.wav",
+                authenticated = true,
+            ),
+        )
+    }
+
+    @Test
+    fun audioExtensionDetectionHandlesHeadersAndMagicBytes() {
+        assertEquals("wav", SupabaseService.detectAudioExtension("audio/wav", ByteArray(0)))
+        assertEquals("mp3", SupabaseService.detectAudioExtension("audio/mpeg", ByteArray(0)))
+        assertEquals("ogg", SupabaseService.detectAudioExtension("audio/ogg", ByteArray(0)))
+        assertEquals("opus", SupabaseService.detectAudioExtension("audio/opus", ByteArray(0)))
+        assertEquals(null, SupabaseService.detectAudioExtension("audio/x-view", ByteArray(0)))
+        assertEquals("wav", SupabaseService.detectAudioExtension("application/octet-stream", "RIFF1234".toByteArray()))
+        assertEquals("mp3", SupabaseService.detectAudioExtension("application/octet-stream", "ID3\u0003\u0000".toByteArray()))
+        assertEquals("ogg", SupabaseService.detectAudioExtension("", "OggS\u0000".toByteArray()))
+    }
+
+    @Test
+    fun voicePreviewParsingAndMimeValidationSupportRealAudioAndRejectXView() {
+        val json = """
+            {
+              "sample_url": "https://rqnbumhburadomrdmzhp.supabase.co/storage/v1/object/public/voice-samples/af_heart.wav",
+              "content_type": "audio/wav; charset=binary",
+              "sample_path": "af_heart.wav"
+            }
+        """.trimIndent()
+        val parsed = SupabaseService.parseVoicePreviewJson(json)
+        assertNotNull(parsed)
+        assertEquals(
+            "https://rqnbumhburadomrdmzhp.supabase.co/storage/v1/object/public/voice-samples/af_heart.wav",
+            parsed!!.sampleUrl,
+        )
+        assertEquals("audio/wav; charset=binary", parsed.contentType)
+        assertEquals("af_heart.wav", parsed.samplePath)
+
+        assertEquals("wav", SupabaseService.supportedAudioExtensionForMimeType(parsed.contentType))
+        assertEquals("mp3", SupabaseService.supportedAudioExtensionForMimeType("audio/mpeg"))
+        assertEquals("ogg", SupabaseService.supportedAudioExtensionForMimeType("audio/ogg"))
+        assertEquals("opus", SupabaseService.supportedAudioExtensionForMimeType("audio/opus"))
+
+        assertEquals(null, SupabaseService.supportedAudioExtensionForMimeType("audio/x-view"))
+        assertEquals(null, SupabaseService.supportedAudioExtensionForMimeType("text/html"))
+        assertEquals(null, SupabaseService.supportedAudioExtensionForMimeType("application/json"))
     }
 }

@@ -66,17 +66,38 @@ class MobileSessionTest {
 
     @Test
     fun trimAndSpeechMetadataWorkOffline() {
-        val s = MobileSession()
-        s.newProject("TrimTest", 1080u, 1920u, 30u)
-        val c = s.addBlank()
-        val delta = s.trim(c, head = false, delta = -TPS)
-        assertEquals(-TPS, delta)
-        assertEquals(3 * TPS, s.timeline().duration)
+        val tmpDir = kotlin.io.path.createTempDirectory("vydra-speech-test").toFile()
+        try {
+            val s = MobileSession()
+            s.start(tmpDir.absolutePath)
+            s.newProject("TrimTest", 1080u, 1920u, 30u)
+            val c = s.addBlank()
+            val delta = s.trim(c, head = false, delta = -TPS)
+            assertEquals(-TPS, delta)
+            assertEquals(3 * TPS, s.timeline().duration)
 
-        val audio = s.previewSpeech(SpeechSettings("Hello Vydra", "basic-female", 1.0, 0))
-        assertEquals(24_000u, audio.sampleRate)
-        assertTrue(audio.pcm.isNotEmpty())
-        assertNull(s.undo()?.let { null }) // verify undo exists without throwing
+            val wav = File(tmpDir, "speech.wav")
+            val sampleRate = 24_000
+            val frames = sampleRate / 2
+            val dataSize = frames * 2
+            val bb = java.nio.ByteBuffer.allocate(44 + dataSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            bb.put("RIFF".toByteArray()).putInt(36 + dataSize).put("WAVE".toByteArray()).put("fmt ".toByteArray())
+            bb.putInt(16).putShort(1).putShort(1).putInt(sampleRate).putInt(sampleRate * 2).putShort(2).putShort(16)
+            bb.put("data".toByteArray()).putInt(dataSize)
+            for (i in 0 until frames) bb.putShort(((i % 80) * 120).toShort())
+            wav.writeBytes(bb.array())
+
+            val settings = SpeechSettings("Hello Vydra", "af_heart", 1.0, 0)
+            val speechId = s.addSpeechFile(wav.absolutePath, settings)
+            assertEquals(settings, s.speechSettings(speechId))
+            val updated = SpeechSettings("Updated Vydra", "am_adam", 1.25, 1)
+            s.editSpeechFile(speechId, wav.absolutePath, updated)
+            assertEquals(updated, s.speechSettings(speechId))
+            assertNotNull(s.undo())
+            assertEquals(settings, s.speechSettings(speechId))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     @Test

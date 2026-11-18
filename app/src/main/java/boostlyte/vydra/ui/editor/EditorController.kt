@@ -11,6 +11,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import boostlyte.vydra.cloud.CatalogVoice
+import boostlyte.vydra.cloud.SupabaseService
+import boostlyte.vydra.cloud.TtsGenerateResult
+import boostlyte.vydra.cloud.UserProfile
+import boostlyte.vydra.cloud.VoiceCatalogResult
+import boostlyte.vydra.cloud.VoicePreviewResult
 import boostlyte.vydra.core.CaptionInfo
 import boostlyte.vydra.core.CaptionLook
 import boostlyte.vydra.core.CaptionStatus
@@ -20,7 +26,7 @@ import boostlyte.vydra.core.LaneKind
 import boostlyte.vydra.core.MobileSession
 import boostlyte.vydra.core.Renderer
 import boostlyte.vydra.core.SessionStatus
-import boostlyte.vydra.core.SpeechAudio
+import boostlyte.vydra.core.SpeechRuntime
 import boostlyte.vydra.core.SpeechSettings
 import boostlyte.vydra.core.TextStyle
 import boostlyte.vydra.core.TimelineInfo
@@ -29,7 +35,6 @@ import boostlyte.vydra.core.VideoProxyGenerator
 import boostlyte.vydra.engine.Engine
 import boostlyte.vydra.engine.ProjectEntry
 import boostlyte.vydra.engine.Projects
-import boostlyte.vydra.engine.intoBitmap
 import boostlyte.vydra.engine.userMessage
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -75,6 +80,16 @@ interface EditorHost {
     fun export()
     /** Ask for the microphone; [onGranted] runs once it may be used. */
     fun requestMicrophone(onGranted: () -> Unit)
+    val supabaseService: SupabaseService
+    val accountProfile: UserProfile?
+    val creditsRemaining: Long?
+    fun onCreditsUpdated(credits: Long?)
+}
+
+sealed interface TtsOutcome {
+    data object Success : TtsOutcome
+    data class InsufficientCredits(val message: String) : TtsOutcome
+    data class Error(val message: String) : TtsOutcome
 }
 
 enum class PickKind { PhotosAndVideos, FilesVisual, FolderVisual, FilesAudio, ReplaceVisual, ExtractAudioVideo }
@@ -151,8 +166,9 @@ class EditorController(
     private data class FrameRequest(val time: Long, val draft: Boolean, val seq: Long)
     private val frameRequests = MutableStateFlow<FrameRequest?>(null)
     private var requestSeq = 0L
-    private val bitmaps = arrayOfNulls<Bitmap>(2)
+    private val bitmaps = arrayOfNulls<Bitmap>(3)
     private var nextBitmap = 0
+    private var settleJob: Job? = null
 
     init {
         scope.launch { renderFrames() }
@@ -272,7 +288,7 @@ class EditorController(
     /** The first frame, small, for the project's card on Home. */
     private suspend fun savePoster() {
         val r = renderer ?: return
-        val bmp = withContext(engine.thumbnails) { runCatching { r.frame(0, 360u, false, null).intoBitmap(null) }.getOrNull() } ?: return
+        val bmp = withContext(engine.thumbnails) { runCatching { r.renderBitmap(0, 360u, false, null) }.getOrNull() } ?: return
         withContext(Dispatchers.IO) { projects.savePoster(project, bmp) }
     }
 
@@ -538,6 +554,7 @@ class EditorController(
     }
 
     private fun requestFrame(t: Long, draft: Boolean) {
+        settleJob?.cancel()
         frameRequests.value = FrameRequest(t, draft, ++requestSeq)
     }
 
@@ -545,15 +562,22 @@ class EditorController(
         frameRequests.filterNotNull().collect { req ->
             val r = renderer ?: return@collect
             val side = if (req.draft && playing) (previewSide * 3 / 4).coerceAtLeast(160) else previewSide
-            val frame = withContext(engine.preview) { runCatching { r.frame(req.time, side.toUInt(), req.draft, null) }.getOrNull() } ?: return@collect
-            val bmp = runCatching { frame.intoBitmap(bitmaps[nextBitmap]) }.getOrNull() ?: return@collect
+            val targetReuse = bitmaps[nextBitmap]
+            val bmp = withContext(engine.preview) {
+                runCatching { r.renderBitmap(req.time, side.toUInt(), req.draft, null, targetReuse) }.getOrNull()
+            } ?: return@collect
             bitmaps[nextBitmap] = bmp
-            nextBitmap = 1 - nextBitmap
+            nextBitmap = (nextBitmap + 1) % bitmaps.size
             picture = bmp.asImageBitmap()
             // a draft that is still the newest wish is redrawn properly once things settle
             if (req.draft && !playing && frameRequests.value?.seq == req.seq) {
-                delay(120)
-                if (frameRequests.value?.seq == req.seq && !playing) requestFrame(req.time, draft = false)
+                settleJob?.cancel()
+                settleJob = scope.launch {
+                    delay(120)
+                    if (frameRequests.value?.seq == req.seq && !playing) {
+                        requestFrame(req.time, draft = false)
+                    }
+                }
             }
         }
     }
@@ -714,25 +738,56 @@ class EditorController(
 
     // ---- speech ----
 
-    /** Speech of [st] to hear before adding it (null when it can't be made; the user is told). */
-    suspend fun previewSpeech(st: SpeechSettings): SpeechAudio? =
-        runCatching { engine.command { previewSpeech(st) } }.onFailure { host.tell(it.userMessage) }.getOrNull()
+    val creditsRemaining: Long? get() = host.creditsRemaining
+    val isSignedIn: Boolean get() = host.accountProfile != null
 
-    suspend fun speechSettings(clip: ULong): SpeechSettings? = runCatching { engine.command { speechSettings(clip) } }.getOrNull()
+    fun showMessage(message: String) = host.tell(message)
 
-    /** Add speech at the playhead, or say speech clip [clip] again. */
-    fun saySpeech(clip: ULong?, st: SpeechSettings) {
+    suspend fun loadVoiceCatalog(): VoiceCatalogResult =
+        host.supabaseService.fetchVoiceCatalog()
+
+    suspend fun fetchVoicePreview(voice: CatalogVoice): VoicePreviewResult {
+        val base = SpeechRuntime.appContext?.cacheDir ?: project.dir
+        val cacheDir = File(base, "voice-samples")
+        return host.supabaseService.fetchVoicePreviewAudio(voice, cacheDir)
+    }
+
+    suspend fun speechSettings(clip: ULong): SpeechSettings? =
+        runCatching { engine.command { speechSettings(clip) } }.getOrNull()
+
+    /** Generate online TTS via Supabase and add (or replace) the speech clip on the timeline. */
+    suspend fun generateAndAddSpeech(clip: ULong?, st: SpeechSettings): TtsOutcome {
         stop()
-        scope.launch {
-            busy = "Making speech…"
-            try {
-                val dir = project.mediaDir.apply { mkdirs() }.absolutePath
-                engine.command { if (clip == null) addSpeech(st, dir) else editSpeech(clip, st, dir) }
-                refresh()
-            } catch (e: Exception) {
-                host.tell(e.userMessage)
-            } finally {
-                busy = null
+        val dir = project.mediaDir.apply { mkdirs() }
+        return when (val res = host.supabaseService.generateTtsAudio(st.text, st.voice, st.pace, st.pitch, dir)) {
+            is TtsGenerateResult.Success -> {
+                try {
+                    engine.command {
+                        if (clip == null) addSpeechFile(res.file.absolutePath, st)
+                        else editSpeechFile(clip, res.file.absolutePath, st)
+                    }
+                    refresh()
+                    host.onCreditsUpdated(res.creditsRemaining)
+                    TtsOutcome.Success
+                } catch (e: Exception) {
+                    res.file.delete()
+                    val msg = e.userMessage
+                    host.tell(msg)
+                    TtsOutcome.Error(msg)
+                }
+            }
+            is TtsGenerateResult.InsufficientCredits -> {
+                host.tell(res.message)
+                host.onCreditsUpdated(null)
+                TtsOutcome.InsufficientCredits(res.message)
+            }
+            is TtsGenerateResult.AuthRequired -> {
+                host.tell(res.message)
+                TtsOutcome.Error(res.message)
+            }
+            is TtsGenerateResult.Error -> {
+                host.tell(res.message)
+                TtsOutcome.Error(res.message)
             }
         }
     }

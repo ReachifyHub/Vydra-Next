@@ -307,16 +307,11 @@ object VideoExporter {
 
             while (frameIdx < totalFrames && !job.cancelled.get()) {
                 val timeTicks = frameIdx * frameTickStep
-                val rendered = renderer.frame(timeTicks, maxSide, draft = false, cancel = null)
-                val rw = rendered.width.toInt()
-                val rh = rendered.height.toInt()
-                val bmp = if (reusableBmp != null && reusableBmp.width == rw && reusableBmp.height == rh) {
-                    reusableBmp
-                } else {
+                val bmp = renderer.renderBitmap(timeTicks, maxSide, draft = false, cancel = null, reuse = reusableBmp)
+                if (reusableBmp !== bmp) {
                     reusableBmp?.recycle()
-                    Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888).also { reusableBmp = it }
+                    reusableBmp = bmp
                 }
-                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rendered.rgba))
 
                 val ptsNs = (frameIdx.toLong() * 1_000_000_000L) / fps
                 eglSurface.drawBitmap(bmp, ptsNs)

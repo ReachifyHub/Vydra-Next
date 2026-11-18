@@ -142,18 +142,16 @@ class MobileSession {
         TimelineEdits.addText(store, text)?.toULong()
     }
 
-    fun previewSpeech(settings: SpeechSettings): SpeechAudio = SpeechAndCaptions.previewSpeech(settings)
-
-    fun addSpeech(settings: SpeechSettings, dir: String): ULong = synchronized(lock) {
-        SpeechAndCaptions.addSpeech(store, settings, dir).toULong()
+    fun addSpeechFile(path: String, settings: SpeechSettings): ULong = synchronized(lock) {
+        SpeechAndCaptions.addSpeechFile(store, path, settings).toULong()
     }
 
     fun speechSettings(clip: ULong): SpeechSettings? = synchronized(lock) {
         SpeechAndCaptions.speechSettings(store, clip.toLong())
     }
 
-    fun editSpeech(clip: ULong, settings: SpeechSettings, dir: String): ULong = synchronized(lock) {
-        SpeechAndCaptions.editSpeech(store, clip.toLong(), settings, dir).toULong()
+    fun editSpeechFile(clip: ULong, path: String, settings: SpeechSettings): ULong = synchronized(lock) {
+        SpeechAndCaptions.editSpeechFile(store, clip.toLong(), path, settings).toULong()
     }
 
     fun startCaptions(model: String, language: String): ULong = synchronized(lock) {

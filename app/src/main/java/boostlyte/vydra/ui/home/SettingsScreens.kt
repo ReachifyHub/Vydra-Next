@@ -55,7 +55,6 @@ import boostlyte.vydra.cloud.UserProfile
 import boostlyte.vydra.core.ModelPackage
 import boostlyte.vydra.core.engineVersion
 import boostlyte.vydra.core.speechModels
-import boostlyte.vydra.core.voicePackage
 import boostlyte.vydra.engine.ModelDownloads
 import boostlyte.vydra.engine.megabytes
 import boostlyte.vydra.ui.AppViewModel
@@ -121,7 +120,7 @@ fun SettingsScreen(vm: AppViewModel) {
     val downloading = ModelDownloads.state?.id
     val stored by produceState(emptyList<Pair<ModelPackage, Long>>(), refresh, downloading) {
         value = withContext(Dispatchers.IO) {
-            runCatching { (speechModels() + voicePackage()).map { it to bytesOnDisk(it) }.filter { it.second > 0 } }.getOrDefault(emptyList())
+            runCatching { speechModels().map { it to bytesOnDisk(it) }.filter { it.second > 0 } }.getOrDefault(emptyList())
         }
     }
     LaunchedEffect(Unit) { vm.refreshAccountProfile(silent = true) }
@@ -131,7 +130,7 @@ fun SettingsScreen(vm: AppViewModel) {
         Row48("About Vydra") { vm.show(Screen.About) }
         if (stored.isNotEmpty()) {
             Spacer(Modifier.height(24.dp))
-            Text("Downloaded for captions and speech", style = FcType.Label, color = Fc.Secondary, modifier = Modifier.padding(horizontal = 12.dp))
+            Text("Downloaded for captions", style = FcType.Label, color = Fc.Secondary, modifier = Modifier.padding(horizontal = 12.dp))
             Spacer(Modifier.height(8.dp))
             for ((p, bytes) in stored) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 12.dp).testTag("settings_model_${p.id}"), verticalAlignment = Alignment.CenterVertically) {
@@ -173,6 +172,7 @@ private fun UserProfileSection(vm: AppViewModel) {
     if (profile != null) {
         ProfileCard(
             profile = profile,
+            creditsRemaining = account.creditsRemaining,
             projectCount = vm.projectList.size,
             busy = account.busy,
             statusMessage = account.statusMessage,
@@ -207,6 +207,7 @@ private fun UserProfileSection(vm: AppViewModel) {
 @Composable
 private fun ProfileCard(
     profile: UserProfile,
+    creditsRemaining: Long?,
     projectCount: Int,
     busy: Boolean,
     statusMessage: String?,
@@ -299,6 +300,12 @@ private fun ProfileCard(
             }
             HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
             ProfileDetailRow("Email", profile.email)
+            HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
+            ProfileDetailRow(
+                label = "Credits",
+                value = creditsRemaining?.let { SupabaseService.formatCredits(it) } ?: if (busy) "Loading…" else "—",
+                tag = "profile_credits_value",
+            )
             val joined = remember(profile.createdAt) { SupabaseService.formatIsoDate(profile.createdAt) }
             if (joined.isNotBlank()) {
                 HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
@@ -334,11 +341,11 @@ private fun ProfileCard(
 }
 
 @Composable
-private fun ProfileDetailRow(label: String, value: String) {
+private fun ProfileDetailRow(label: String, value: String, tag: String? = null) {
     Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
         Text(label, style = FcType.Caption, color = Fc.Detail)
         Spacer(Modifier.height(2.dp))
-        Text(value, style = FcType.BodySmall, color = Fc.Title)
+        Text(value, style = FcType.BodySmall, color = Fc.Title, modifier = if (tag != null) Modifier.testTag(tag) else Modifier)
     }
 }
 

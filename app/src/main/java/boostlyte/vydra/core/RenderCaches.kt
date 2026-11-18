@@ -113,18 +113,26 @@ object RenderCaches {
     }
     private val retrievers = RetrieverPool(maxSize = 5)
     private const val MAX_AUDIO_STREAMS = 12
+    private const val MAX_VIDEO_STREAMS = 4
     private val audioStreams = LinkedHashMap<String, StreamingAudioSource>(16, 0.75f, true)
+    private val videoStreams = LinkedHashMap<String, StreamingVideoSource>(8, 0.75f, true)
 
     fun trimAll() {
         stills.evictAll()
         videoFrames.evictAll()
         retrievers.releaseAll()
-        val toClose = synchronized(audioStreams) {
+        val audioToClose = synchronized(audioStreams) {
             val list = audioStreams.values.toList()
             audioStreams.clear()
             list
         }
-        toClose.forEach { runCatching { it.close() } }
+        audioToClose.forEach { runCatching { it.close() } }
+        val videoToClose = synchronized(videoStreams) {
+            val list = videoStreams.values.toList()
+            videoStreams.clear()
+            list
+        }
+        videoToClose.forEach { runCatching { it.close() } }
     }
 
     fun getStillBitmap(path: String, maxLong: Int): Bitmap? {
@@ -153,14 +161,54 @@ object RenderCaches {
         }
     }
 
-    fun getVideoFrame(path: String, mediaTimeTicks: Long, maxLong: Int, draft: Boolean): Bitmap? {
-        if (!File(path).isFile) return null
-        val stepUs = if (draft) 66_666L else 33_333L
+    internal fun quantizeFrameUs(mediaTimeTicks: Long, stepUs: Long): Long {
         val us = (mediaTimeTicks.toDouble() / TPS * 1_000_000.0).toLong().coerceAtLeast(0L)
+        return (us / stepUs) * stepUs
+    }
+
+    private fun getVideoSource(path: String): StreamingVideoSource? {
+        if (path.isEmpty() || !File(path).isFile) return null
+        var evicted: StreamingVideoSource? = null
+        val source = synchronized(videoStreams) {
+            videoStreams[path]?.let { return@synchronized it }
+            val created = StreamingVideoSource(path)
+            videoStreams[path] = created
+            if (videoStreams.size > MAX_VIDEO_STREAMS) {
+                val firstKey = videoStreams.keys.first()
+                evicted = videoStreams.remove(firstKey)
+            }
+            created
+        }
+        evicted?.let { runCatching { it.close() } }
+        return source
+    }
+
+    fun getVideoFrame(
+        path: String,
+        mediaTimeTicks: Long,
+        maxLong: Int,
+        draft: Boolean,
+        sequential: Boolean = true,
+    ): Bitmap? {
+        if (!File(path).isFile) return null
+        val us = (mediaTimeTicks.toDouble() / TPS * 1_000_000.0).toLong().coerceAtLeast(0L)
+        val stepUs = when {
+            sequential -> 16_000L
+            draft -> 66_666L
+            else -> 33_333L
+        }
         val quantizedUs = (us / stepUs) * stepUs
         val bucketSide = maxLong.coerceIn(64, 2160)
         val key = "$path@$quantizedUs@$bucketSide"
         videoFrames.get(key)?.let { if (!it.isRecycled) return it }
+
+        if (sequential) {
+            val decoded = getVideoSource(path)?.frameAt(us, bucketSide)
+            if (decoded != null) {
+                videoFrames.put(key, decoded)
+                return decoded
+            }
+        }
 
         val opt = if (draft) MediaMetadataRetriever.OPTION_CLOSEST_SYNC else MediaMetadataRetriever.OPTION_CLOSEST
         val bmp = retrievers.withRetriever(path) { r ->
@@ -230,11 +278,13 @@ object RenderCaches {
         computeAudioPeaksStreaming(path, sampleRate, fromTick, toTick, buckets)
 
     fun invalidatePath(path: String) {
-        val removed = synchronized(audioStreams) {
+        val removedAudio = synchronized(audioStreams) {
             val keys = audioStreams.keys.filter { it.startsWith("$path@") }
             keys.mapNotNull { audioStreams.remove(it) }
         }
-        removed.forEach { runCatching { it.close() } }
+        removedAudio.forEach { runCatching { it.close() } }
+        val removedVideo = synchronized(videoStreams) { videoStreams.remove(path) }
+        runCatching { removedVideo?.close() }
     }
 }
 

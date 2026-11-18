@@ -27,11 +27,26 @@ class Renderer(
     fun sampleRate(): UInt = snapshot.sampleRate.coerceIn(8000, 192_000).toUInt()
 
     fun frame(time: Long, maxSide: UInt, draft: Boolean, cancel: CancelToken?): Frame {
+        val outBmp = renderBitmap(time, maxSide, draft, cancel, reuse = null)
+        return FrameUtils.bitmapToFrame(outBmp, time, recycle = true)
+    }
+
+    fun renderBitmap(
+        time: Long,
+        maxSide: UInt,
+        draft: Boolean,
+        cancel: CancelToken?,
+        reuse: Bitmap? = null,
+    ): Bitmap {
         if (cancel?.isCancelled() == true) throw MobileException("cancelled")
         val (outW, outH) = scaledDimensions(snapshot.width, snapshot.height, maxSide.toInt())
-        val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canReuse = reuse != null && !reuse.isRecycled && reuse.isMutable && reuse.width == outW && reuse.height == outH
+        val outBmp = if (canReuse) {
+            reuse!!.also { it.eraseColor(Color.BLACK) }
+        } else {
+            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also { it.eraseColor(Color.BLACK) }
+        }
         val canvas = Canvas(outBmp)
-        canvas.drawColor(Color.BLACK)
         val sx = outW.toFloat() / snapshot.width.coerceAtLeast(1)
 
         // 1. Main track (lane 0) + transitions
@@ -43,7 +58,7 @@ class Renderer(
         // 2. Overlay video/image/text lanes bottom-to-top (index 1..)
         for (li in 1 until snapshot.videoLanes.size) {
             if (cancel?.isCancelled() == true) {
-                outBmp.recycle()
+                if (!canReuse) outBmp.recycle()
                 throw MobileException("cancelled")
             }
             val lane = snapshot.videoLanes[li]
@@ -62,7 +77,7 @@ class Renderer(
             }
         }
 
-        return FrameUtils.bitmapToFrame(outBmp, time, recycle = true)
+        return outBmp
     }
 
     fun thumbnail(item: ULong, time: Long, maxSide: UInt, cancel: CancelToken?): Frame {
@@ -71,7 +86,7 @@ class Renderer(
         val side = maxSide.toInt().coerceIn(32, 512)
         val srcBmp: Bitmap? = when (rec.kind) {
             ClipKind.IMAGE -> RenderCaches.getStillBitmap(rec.path, side)
-            ClipKind.VIDEO -> RenderCaches.getVideoFrame(resolveVideoPath(rec, draft = true), time, side, draft = true)
+            ClipKind.VIDEO -> RenderCaches.getVideoFrame(resolveVideoPath(rec, draft = true), time, side, draft = true, sequential = false)
             else -> null
         }
         if (srcBmp == null) {
@@ -196,7 +211,7 @@ class Renderer(
             s.videoLanes.firstNotNullOfOrNull { l -> l.clips.firstOrNull { it.id == clip.toLong() } }
         } ?: throw MobileException("Clip not found.")
         val side = maxSide.toInt().coerceIn(32, 320)
-        val raw = loadClipSourceBitmap(loc, time, side, draft = true)
+        val raw = loadClipSourceBitmap(loc, time, side, draft = true, sequential = false)
             ?: Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888).also { Canvas(it).drawColor(Color.DKGRAY) }
         val (tw, th) = scaledDimensions(raw.width, raw.height, side)
         var work = Bitmap.createScaledBitmap(raw, tw, th, true)
@@ -374,13 +389,19 @@ class Renderer(
         return item.path
     }
 
-    private fun loadClipSourceBitmap(c: ClipRecord, time: Long, maxSide: Int, draft: Boolean): Bitmap? {
+    private fun loadClipSourceBitmap(
+        c: ClipRecord,
+        time: Long,
+        maxSide: Int,
+        draft: Boolean,
+        sequential: Boolean = true,
+    ): Bitmap? {
         val item = snapshot.items[c.itemId]
         return when (c.kind) {
             ClipKind.BLANK -> Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).also { Canvas(it).drawColor(Color.BLACK) }
             ClipKind.IMAGE -> {
                 if (c.frameHold != null && item != null) {
-                    RenderCaches.getVideoFrame(resolveVideoPath(item, draft), c.frameHold!!, maxSide, draft)
+                    RenderCaches.getVideoFrame(resolveVideoPath(item, draft), c.frameHold!!, maxSide, draft, sequential = false)
                 } else if (item != null) {
                     RenderCaches.getStillBitmap(item.path, maxSide)
                 } else null
@@ -389,7 +410,7 @@ class Renderer(
                 if (item == null || item.path.isEmpty()) return null
                 val rel = (time - c.start).coerceAtLeast(0L)
                 val srcTime = c.sourceIn + (rel * abs(c.speed)).roundToLong()
-                RenderCaches.getVideoFrame(resolveVideoPath(item, draft), srcTime, maxSide, draft)
+                RenderCaches.getVideoFrame(resolveVideoPath(item, draft), srcTime, maxSide, draft, sequential = sequential)
             }
             else -> null
         }

@@ -1,24 +1,14 @@
 package boostlyte.vydra.core
 
 import android.content.Context
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
-import kotlin.math.sin
 
 object SpeechRuntime {
     @Volatile
@@ -121,31 +111,7 @@ fun speechModels(): List<ModelPackage> {
     }
 }
 
-fun voicePackage(): ModelPackage {
-    val root = SpeechRuntime.dataRootDir.ifBlank { "/data/local/tmp/vydra" }
-    return ModelPackage(
-        id = "voices-core",
-        name = "On-device Voices",
-        description = "Built-in Android TextToSpeech & vocal synthesizer.",
-        size = 0uL,
-        missing = 0uL,
-        installed = true,
-        license = "Apache-2.0",
-        source = "Built-in on-device engine",
-        dir = File(root, "models/voices").absolutePath,
-        files = emptyList(),
-    )
-}
-
-fun voices(): List<VoiceInfo> = listOf(
-    VoiceInfo("basic-female", "Clara", "Clear neutral voice", female = true, natural = true, installed = true),
-    VoiceInfo("basic-male", "Marcus", "Warm steady voice", female = false, natural = true, installed = true),
-    VoiceInfo("bright-female", "Nadia", "Bright upbeat voice", female = true, natural = true, installed = true),
-    VoiceInfo("deep-male", "Julian", "Deep documentary voice", female = false, natural = true, installed = true),
-)
-
 object SpeechAndCaptions {
-    private const val SAMPLE_RATE = 24_000
     private val nextJobId = AtomicLong(1L)
     private val captionJobs = ConcurrentHashMap<Long, CaptionJob>()
 
@@ -154,21 +120,12 @@ object SpeechAndCaptions {
         val cancelled: AtomicBoolean = AtomicBoolean(false),
     )
 
-    fun previewSpeech(settings: SpeechSettings): SpeechAudio {
+    fun addSpeechFile(store: ProjectStore, filePath: String, settings: SpeechSettings): Long {
         val text = settings.text.trim()
         if (text.isEmpty()) throw MobileException("Type some text first.")
-        val pcm = synthesizeToFloatPcm(settings)
-        val bytes = ByteArray(pcm.size * 4)
-        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        for (v in pcm) bb.putFloat(v)
-        return SpeechAudio(SAMPLE_RATE.toUInt(), bytes)
-    }
-
-    fun addSpeech(store: ProjectStore, settings: SpeechSettings, dir: String): Long {
-        val text = settings.text.trim()
-        if (text.isEmpty()) throw MobileException("Type some text first.")
-        val file = nextSpeechFile(File(dir))
-        writeWav(file, settings)
+        val file = File(filePath)
+        if (!file.isFile || file.length() == 0L) throw MobileException("Generated speech file could not be read.")
+        RenderCaches.invalidatePath(file.absolutePath)
         val probed = MediaProber.probe(file.absolutePath)
         var clipId = 0L
         store.recordEdit("Add speech") { snap ->
@@ -196,12 +153,13 @@ object SpeechAndCaptions {
         return store.snapshot.items[loc.clip.itemId]?.speech
     }
 
-    fun editSpeech(store: ProjectStore, clipId: Long, settings: SpeechSettings, dir: String): Long {
+    fun editSpeechFile(store: ProjectStore, clipId: Long, filePath: String, settings: SpeechSettings): Long {
         val text = settings.text.trim()
         if (text.isEmpty()) throw MobileException("Type some text first.")
+        val file = File(filePath)
+        if (!file.isFile || file.length() == 0L) throw MobileException("Generated speech file could not be read.")
+        RenderCaches.invalidatePath(file.absolutePath)
         val loc = TimelineEdits.findClipOrThrow(store.snapshot, clipId)
-        val file = nextSpeechFile(File(dir))
-        writeWav(file, settings)
         val probed = MediaProber.probe(file.absolutePath)
         store.recordEdit("Edit speech") { snap ->
             val cur = TimelineEdits.findClipOrThrow(snap, clipId)
@@ -574,135 +532,6 @@ object SpeechAndCaptions {
     private fun speechName(text: String): String {
         val clean = text.trim().lines().firstOrNull().orEmpty()
         return if (clean.length <= 28) clean else clean.take(27) + "…"
-    }
-
-    private fun nextSpeechFile(dir: File): File {
-        dir.mkdirs()
-        var n = 1
-        while (File(dir, "Speech $n.wav").exists()) n++
-        return File(dir, "Speech $n.wav")
-    }
-
-    private fun writeWav(file: File, settings: SpeechSettings) {
-        val ctx = SpeechRuntime.appContext
-        if (ctx != null && synthesizeViaAndroidTts(ctx, file, settings)) {
-            RenderCaches.invalidatePath(file.absolutePath)
-            return
-        }
-        val pcm = synthesizeToFloatPcm(settings)
-        writeFloatAsWav16(file, pcm, SAMPLE_RATE)
-        RenderCaches.invalidatePath(file.absolutePath)
-    }
-
-    private fun synthesizeViaAndroidTts(ctx: Context, target: File, settings: SpeechSettings): Boolean {
-        val ready = CountDownLatch(1)
-        var okInit = false
-        var ttsRef: TextToSpeech? = null
-        ttsRef = TextToSpeech(ctx) { status ->
-            okInit = status == TextToSpeech.SUCCESS
-            ready.countDown()
-        }
-        try {
-            if (!ready.await(3, TimeUnit.SECONDS) || !okInit) return false
-            val tts = ttsRef ?: return false
-            tts.language = Locale.US
-            val rate = settings.pace.toFloat().coerceIn(0.5f, 2.0f)
-            val pitch = (1.0f + settings.pitch * 0.14f).coerceIn(0.6f, 1.5f)
-            tts.setSpeechRate(rate)
-            tts.setPitch(pitch)
-
-            val done = CountDownLatch(1)
-            var success = false
-            val uid = UUID.randomUUID().toString()
-            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {}
-                override fun onDone(utteranceId: String?) {
-                    if (utteranceId == uid) {
-                        success = true
-                        done.countDown()
-                    }
-                }
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    if (utteranceId == uid) done.countDown()
-                }
-            })
-            val res = tts.synthesizeToFile(settings.text, null, target, uid)
-            if (res != TextToSpeech.SUCCESS) return false
-            done.await(10, TimeUnit.SECONDS)
-            return success && target.isFile && target.length() > 44
-        } catch (_: Exception) {
-            return false
-        } finally {
-            runCatching { ttsRef?.shutdown() }
-        }
-    }
-
-    private fun synthesizeToFloatPcm(settings: SpeechSettings): FloatArray {
-        val words = settings.text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-        val pace = settings.pace.coerceIn(0.5, 2.0)
-        val basePitch = when {
-            settings.voice.contains("female") -> 215.0
-            settings.voice.contains("deep") -> 115.0
-            else -> 138.0
-        } * Math.pow(2.0, settings.pitch / 12.0 * 1.5)
-
-        val chunks = ArrayList<FloatArray>()
-        var totalSamples = 0
-        for ((wIdx, w) in words.withIndex()) {
-            val syllables = max(1, (w.length + 2) / 3)
-            for (s in 0 until syllables) {
-                val durSec = (0.14 / pace).coerceIn(0.06, 0.32)
-                val n = (durSec * SAMPLE_RATE).roundToInt()
-                val arr = FloatArray(n)
-                val f0 = basePitch * (1.0 + 0.08 * sin(wIdx * 1.3 + s * 0.9))
-                val f1 = 520.0 + ((w.hashCode() + s * 97) and 0xFF) * 1.5
-                for (i in 0 until n) {
-                    val t = i.toDouble() / SAMPLE_RATE
-                    val env = sin(PI * i / n).toFloat()
-                    val v = (0.45 * sin(2 * PI * f0 * t) +
-                        0.28 * sin(2 * PI * (f0 * 2) * t) +
-                        0.18 * sin(2 * PI * f1 * t)).toFloat() * env * 0.55f
-                    arr[i] = v
-                }
-                chunks += arr
-                totalSamples += n
-            }
-            val gapSamples = ((0.06 / pace) * SAMPLE_RATE).roundToInt()
-            chunks += FloatArray(gapSamples)
-            totalSamples += gapSamples
-        }
-        val out = FloatArray(max(totalSamples, SAMPLE_RATE / 4))
-        var pos = 0
-        for (c in chunks) {
-            System.arraycopy(c, 0, out, pos, c.size)
-            pos += c.size
-        }
-        return out
-    }
-
-    private fun writeFloatAsWav16(file: File, pcm: FloatArray, rate: Int) {
-        val dataSize = pcm.size * 2
-        val byteRate = rate * 2
-        val buf = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN)
-        buf.put("RIFF".toByteArray())
-        buf.putInt(36 + dataSize)
-        buf.put("WAVE".toByteArray())
-        buf.put("fmt ".toByteArray())
-        buf.putInt(16)
-        buf.putShort(1) // PCM
-        buf.putShort(1) // mono
-        buf.putInt(rate)
-        buf.putInt(byteRate)
-        buf.putShort(2)
-        buf.putShort(16)
-        buf.put("data".toByteArray())
-        buf.putInt(dataSize)
-        for (v in pcm) {
-            val s = (v.coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
-            buf.putShort(s)
-        }
-        file.writeBytes(buf.array())
     }
 
     private fun splitSentences(text: String): List<String> {

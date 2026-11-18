@@ -23,6 +23,7 @@ import boostlyte.vydra.cloud.AccountState
 import boostlyte.vydra.cloud.SupabaseAuthResult
 import boostlyte.vydra.cloud.SupabaseProfileResult
 import boostlyte.vydra.cloud.SupabaseService
+import boostlyte.vydra.cloud.UserProfile
 import boostlyte.vydra.core.ExportQuality
 import boostlyte.vydra.core.ExportSettings
 import boostlyte.vydra.core.frameSizeFor
@@ -125,6 +126,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         return AccountState(
             configured = cfg.isConfigured,
             profile = supabase.currentProfile(),
+            creditsRemaining = supabase.currentCreditsRemaining(),
         )
     }
 
@@ -133,7 +135,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
     }
 
     fun refreshAccountProfile(silent: Boolean = false) {
-        if (accountState.busy) return
+        if (accountState.busy && !silent) return
         if (supabase.currentSession() == null) {
             accountState = buildInitialAccountState()
             return
@@ -147,14 +149,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = res.profile,
-                        statusMessage = if (silent) null else "Profile updated.",
-                        isError = false,
+                        creditsRemaining = res.creditsRemaining ?: accountState.creditsRemaining,
+                        statusMessage = if (silent) accountState.statusMessage else "Profile updated.",
+                        isError = if (silent) accountState.isError else false,
                     )
                 }
                 is SupabaseProfileResult.AuthRequired -> {
                     accountState = accountState.copy(
                         busy = false,
                         profile = null,
+                        creditsRemaining = null,
                         statusMessage = if (silent) null else res.message,
                         isError = !silent,
                     )
@@ -162,8 +166,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                 is SupabaseProfileResult.Error -> {
                     accountState = accountState.copy(
                         busy = false,
-                        statusMessage = if (silent) null else res.message,
-                        isError = !silent,
+                        statusMessage = if (silent) accountState.statusMessage else res.message,
+                        isError = if (silent) accountState.isError else true,
                     )
                 }
             }
@@ -179,10 +183,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = res.session.profile,
+                        creditsRemaining = supabase.currentCreditsRemaining(),
                         statusMessage = "Welcome back, ${res.session.profile.effectiveName}!",
                         isError = false,
                     )
                     tell("Signed in as ${res.session.profile.email}")
+                    refreshAccountProfile(silent = true)
                 }
                 is SupabaseAuthResult.ConfirmationPending -> {
                     accountState = accountState.copy(busy = false, statusMessage = res.message, isError = false)
@@ -203,10 +209,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = res.session.profile,
+                        creditsRemaining = supabase.currentCreditsRemaining(),
                         statusMessage = "Account created! Welcome, ${res.session.profile.effectiveName}.",
                         isError = false,
                     )
                     tell("Account created")
+                    refreshAccountProfile(silent = true)
                 }
                 is SupabaseAuthResult.ConfirmationPending -> {
                     accountState = accountState.copy(busy = false, statusMessage = res.message, isError = false)
@@ -227,6 +235,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = res.profile,
+                        creditsRemaining = res.creditsRemaining ?: accountState.creditsRemaining,
                         statusMessage = "Display name updated.",
                         isError = false,
                     )
@@ -236,6 +245,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = null,
+                        creditsRemaining = null,
                         statusMessage = res.message,
                         isError = true,
                     )
@@ -254,6 +264,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
             accountState = accountState.copy(
                 busy = false,
                 profile = null,
+                creditsRemaining = null,
                 statusMessage = "Signed out.",
                 isError = false,
             )
@@ -283,6 +294,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
 
     override fun requestMicrophone(onGranted: () -> Unit) {
         micRequests.trySend(onGranted)
+    }
+
+    override val supabaseService: SupabaseService
+        get() = supabase
+
+    override val accountProfile: UserProfile?
+        get() = accountState.profile
+
+    override val creditsRemaining: Long?
+        get() = accountState.creditsRemaining
+
+    override fun onCreditsUpdated(credits: Long?) {
+        if (credits != null) {
+            accountState = accountState.copy(creditsRemaining = credits)
+        }
+        refreshAccountProfile(silent = true)
     }
 
     // ---- navigation ----

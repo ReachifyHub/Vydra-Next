@@ -1,9 +1,7 @@
 package boostlyte.vydra.ui.editor
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
+import android.media.MediaPlayer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -42,15 +40,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import boostlyte.vydra.cloud.CatalogVoice
+import boostlyte.vydra.cloud.SupabaseService
+import boostlyte.vydra.cloud.VoiceCatalogResult
+import boostlyte.vydra.cloud.VoicePreviewResult
 import boostlyte.vydra.core.CaptionLook
 import boostlyte.vydra.core.CaptionPosition
 import boostlyte.vydra.core.ModelPackage
-import boostlyte.vydra.core.SpeechAudio
 import boostlyte.vydra.core.SpeechSettings
-import boostlyte.vydra.core.VoiceInfo
 import boostlyte.vydra.core.speechModels
-import boostlyte.vydra.core.voicePackage
-import boostlyte.vydra.core.voices
 import boostlyte.vydra.engine.ModelDownloads
 import boostlyte.vydra.engine.megabytes
 import boostlyte.vydra.ui.DialogButton
@@ -67,11 +65,10 @@ import boostlyte.vydra.ui.SelectChip
 import boostlyte.vydra.ui.SliderRow
 import boostlyte.vydra.ui.ToolPanel
 import boostlyte.vydra.ui.glyph
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.io.File
+import java.io.FileInputStream
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -248,58 +245,69 @@ private fun DownloadDialog(title: String, text: String, onDismiss: () -> Unit, o
     }
 }
 
-/** Plays synthesized speech once (for hearing a voice before adding it). */
-private class SpeechPlayer {
-    private var track: AudioTrack? = null
+/** Plays voice preview audio files (cached from Supabase Storage or generated via voice-preview). */
+private class VoicePreviewPlayer {
+    private var player: MediaPlayer? = null
 
-    fun play(a: SpeechAudio) {
+    fun play(file: File, onFinished: () -> Unit, onError: (String) -> Unit) {
         stop()
-        val samples = a.pcm.size / 4
-        if (samples == 0) return
-        val rate = a.sampleRate.toInt().coerceIn(8000, 192_000)
-        val floats = FloatArray(samples)
-        ByteBuffer.wrap(a.pcm).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(floats)
-        val t = runCatching {
-            AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setBufferSizeInBytes(samples * 4)
-                .setTransferMode(AudioTrack.MODE_STATIC)
-                .build()
-        }.getOrNull() ?: return
-        t.write(floats, 0, samples, AudioTrack.WRITE_BLOCKING)
-        t.play()
-        track = t
+        val mp = MediaPlayer()
+        try {
+            FileInputStream(file).use { fis ->
+                mp.setDataSource(fis.fd)
+            }
+            mp.setOnCompletionListener {
+                stop()
+                onFinished()
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                stop()
+                onFinished()
+                onError("Could not play voice preview.")
+                true
+            }
+            mp.prepare()
+            mp.start()
+            player = mp
+        } catch (ex: Exception) {
+            runCatching { mp.release() }
+            onFinished()
+            onError(ex.message ?: "Could not play voice preview.")
+        }
     }
 
     fun stop() {
-        val t = track ?: return
-        track = null
-        runCatching { t.stop() }
-        runCatching { t.release() }
+        val p = player ?: return
+        player = null
+        runCatching { if (p.isPlaying) p.stop() }
+        runCatching { p.release() }
     }
 }
 
-/** Text to speech: what to say, the voice, its pace and pitch; hear it, then add it. */
+/** Text to speech: what to say, the online voice, its pace and pitch; hear it, then add it. */
 @Composable
 fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var text by remember(panel) { mutableStateOf("") }
-    var voice by remember(panel) { mutableStateOf(prefs(ctx).getString("voice", "basic-female") ?: "basic-female") }
+    var voice by remember(panel) { mutableStateOf(prefs(ctx).getString("voice", "") ?: "") }
     var pace by remember(panel) { mutableStateOf(1.0) }
     var pitch by remember(panel) { mutableStateOf(0) }
-    var all by remember { mutableStateOf<List<VoiceInfo>>(emptyList()) }
-    var pkg by remember { mutableStateOf<ModelPackage?>(null) }
-    var asking by remember { mutableStateOf(false) }
-    var hearing by remember { mutableStateOf<Job?>(null) }
-    val player = remember { SpeechPlayer() }
+
+    var catalogVoices by remember { mutableStateOf<List<CatalogVoice>>(emptyList()) }
+    var loadingVoices by remember { mutableStateOf(true) }
+    var voicesError by remember { mutableStateOf<String?>(null) }
+    var catalogReloadTick by remember { mutableStateOf(0) }
+
+    var previewBusy by remember { mutableStateOf(false) }
+    var previewGenerating by remember { mutableStateOf(false) }
+    var playingPreview by remember { mutableStateOf(false) }
+    var generatingTts by remember { mutableStateOf(false) }
+    var ttsError by remember { mutableStateOf<String?>(null) }
+
+    val player = remember { VoicePreviewPlayer() }
     DisposableEffect(Unit) { onDispose { player.stop() } }
-    val download = ModelDownloads.state
-    LaunchedEffect(download == null) {
-        all = withContext(Dispatchers.IO) { voices() }
-        pkg = withContext(Dispatchers.IO) { voicePackage() }
-    }
+
     LaunchedEffect(panel) {
         val c = panel.clip ?: return@LaunchedEffect
         ed.speechSettings(c)?.let {
@@ -309,14 +317,43 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
             pitch = it.pitch
         }
     }
-    fun settings() = SpeechSettings(text.trim(), voice, pace, pitch)
-    val usable = all.filter { it.installed }
+
+    LaunchedEffect(catalogReloadTick) {
+        loadingVoices = true
+        voicesError = null
+        when (val res = ed.loadVoiceCatalog()) {
+            is VoiceCatalogResult.Loaded -> {
+                catalogVoices = res.voices
+                loadingVoices = false
+                if (res.voices.isNotEmpty() && res.voices.none { it.id == voice }) {
+                    voice = res.voices.first().id
+                }
+            }
+            is VoiceCatalogResult.Error -> {
+                loadingVoices = false
+                voicesError = res.message
+            }
+        }
+    }
+
+    val selectedVoice = catalogVoices.firstOrNull { it.id == voice }
+    val charCount = text.trim().length
+    val credits = ed.creditsRemaining
+    val insufficientCredits = credits != null && charCount > credits
+
+    fun settings() = SpeechSettings(text.trim(), selectedVoice?.id ?: voice, pace, pitch)
+
     ToolPanel(if (panel.clip == null) "Text to speech" else "Edit speech", close, modifier.imePadding(), tag = "speech_panel") {
         val pad = Modifier.padding(horizontal = FcSize.PanelPadding)
         Column(Modifier.fillMaxWidth()) {
             BasicTextField(
                 value = text,
-                onValueChange = { if (it.length <= 2000) text = it },
+                onValueChange = {
+                    if (it.length <= 50_000) {
+                        text = it
+                        ttsError = null
+                    }
+                },
                 textStyle = TextStyle(fontFamily = Inter, fontSize = 17.sp, color = Fc.Title),
                 cursorBrush = SolidColor(Fc.Title),
                 minLines = 3,
@@ -332,19 +369,71 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
                     inner()
                 },
             )
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = FcSize.PanelPadding),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Characters: ${SupabaseService.formatCredits(charCount.toLong())}",
+                    style = FcType.Caption,
+                    color = Fc.Secondary,
+                    modifier = Modifier.testTag("speech_character_count"),
+                )
+                Text(
+                    "Cost: ${SupabaseService.formatCredits(charCount.toLong())} ${if (charCount == 1) "credit" else "credits"}",
+                    style = FcType.Caption,
+                    color = if (insufficientCredits) Fc.Negative else Fc.Secondary,
+                    modifier = Modifier.testTag("speech_credit_cost"),
+                )
+            }
+            val notice = when {
+                ttsError != null -> ttsError to true
+                insufficientCredits -> "Insufficient credits (balance: ${SupabaseService.formatCredits(credits!!)})." to true
+                !ed.isSignedIn -> "Sign in from Settings to generate speech." to false
+                else -> null
+            }
+            if (notice != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    notice.first!!,
+                    style = FcType.BodySmall,
+                    color = if (notice.second) Fc.Negative else Fc.Detail,
+                    modifier = pad.testTag("speech_status_message"),
+                )
+            }
+            Spacer(Modifier.height(14.dp))
             Text("Voice", style = FcType.Label, color = Fc.Secondary, modifier = pad)
             Spacer(Modifier.height(8.dp))
-            ChipRow {
-                for (v in usable) SelectChip(v.name, voice == v.id, { voice = v.id }, tag = "speech_voice_${v.id}")
-                val p = pkg
-                if (p != null && !p.installed && download == null) {
-                    SelectChip("Natural voices · ${megabytes(p.missing.toLong())}", false, { asking = true }, tag = "speech_get_natural_voices")
+            when {
+                loadingVoices && catalogVoices.isEmpty() -> {
+                    Text("Loading voices…", style = FcType.BodySmall, color = Fc.Detail, modifier = pad)
                 }
-            }
-            if (download != null && download.id == pkg?.id) {
-                Spacer(Modifier.height(12.dp))
-                Column(pad) { DownloadBlock(download) }
+                voicesError != null && catalogVoices.isEmpty() -> {
+                    Row(pad.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(voicesError!!, style = FcType.BodySmall, color = Fc.Negative, modifier = Modifier.weight(1f))
+                        SelectChip("Retry", false, { catalogReloadTick++ }, tag = "speech_voices_retry")
+                    }
+                }
+                catalogVoices.isEmpty() -> {
+                    Text("No active voices available.", style = FcType.BodySmall, color = Fc.Detail, modifier = pad)
+                }
+                else -> {
+                    ChipRow {
+                        for (v in catalogVoices) {
+                            SelectChip(
+                                label = v.displayName,
+                                selected = voice == v.id,
+                                onClick = {
+                                    voice = v.id
+                                    ttsError = null
+                                },
+                                tag = "speech_voice_${v.id}",
+                            )
+                        }
+                    }
+                }
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -366,37 +455,112 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
                 tag = "speech_pitch_slider",
             )
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = FcSize.PanelPadding, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = FcSize.PanelPadding, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Box(Modifier.testTag("speech_listen_button")) {
-                DialogButton(if (hearing != null) "Making…" else "Listen", {
-                    if (text.isBlank() || hearing != null) return@DialogButton
-                    hearing = scope.launch {
-                        try {
-                            ed.previewSpeech(settings())?.let { player.play(it) }
-                        } finally {
-                            hearing = null
+                val listenLabel = when {
+                    previewBusy && previewGenerating -> "Generating preview…"
+                    previewBusy -> "Loading…"
+                    playingPreview -> "Stop"
+                    else -> "Listen"
+                }
+                DialogButton(
+                    text = listenLabel,
+                    onClick = {
+                        if (playingPreview) {
+                            player.stop()
+                            playingPreview = false
+                            return@DialogButton
+                        }
+                        val v = selectedVoice ?: return@DialogButton
+                        if (previewBusy || generatingTts) return@DialogButton
+                        ttsError = null
+                        previewGenerating = v.samplePath.isNullOrBlank()
+                        previewBusy = true
+                        scope.launch {
+                            when (val res = ed.fetchVoicePreview(v)) {
+                                is VoicePreviewResult.Ready -> {
+                                    previewBusy = false
+                                    previewGenerating = false
+                                    if (res.generated) {
+                                        val newPath = res.samplePath ?: "generated/${v.id}"
+                                        catalogVoices = catalogVoices.map { item ->
+                                            if (item.id == v.id && item.samplePath.isNullOrBlank()) {
+                                                item.copy(samplePath = newPath)
+                                            } else {
+                                                item
+                                            }
+                                        }
+                                        // Quietly refresh voice_catalog so future previews pick up the stored sample_path
+                                        launch {
+                                            when (val refreshed = ed.loadVoiceCatalog()) {
+                                                is VoiceCatalogResult.Loaded -> catalogVoices = refreshed.voices
+                                                is VoiceCatalogResult.Error -> Unit
+                                            }
+                                        }
+                                    }
+                                    playingPreview = true
+                                    player.play(
+                                        file = res.file,
+                                        onFinished = { playingPreview = false },
+                                        onError = { msg ->
+                                            playingPreview = false
+                                            ttsError = msg
+                                            ed.showMessage(msg)
+                                        },
+                                    )
+                                }
+                                is VoicePreviewResult.Error -> {
+                                    previewBusy = false
+                                    previewGenerating = false
+                                    ttsError = res.message
+                                    ed.showMessage(res.message)
+                                }
+                            }
+                        }
+                    },
+                    filled = false,
+                    enabled = selectedVoice != null && !previewBusy && !generatingTts,
+                )
+            }
+            PrimaryButton(
+                text = when {
+                    generatingTts -> "Generating…"
+                    panel.clip == null -> "Add"
+                    else -> "Save"
+                },
+                onClick = {
+                    val v = selectedVoice ?: return@PrimaryButton
+                    if (charCount <= 0 || insufficientCredits || generatingTts) return@PrimaryButton
+                    prefs(ctx).edit().putString("voice", v.id).apply()
+                    player.stop()
+                    playingPreview = false
+                    ttsError = null
+                    generatingTts = true
+                    scope.launch {
+                        when (val outcome = ed.generateAndAddSpeech(panel.clip, settings())) {
+                            TtsOutcome.Success -> {
+                                generatingTts = false
+                                close()
+                            }
+                            is TtsOutcome.InsufficientCredits -> {
+                                generatingTts = false
+                                ttsError = outcome.message
+                            }
+                            is TtsOutcome.Error -> {
+                                generatingTts = false
+                                ttsError = outcome.message
+                            }
                         }
                     }
-                }, filled = false, enabled = text.isNotBlank())
-            }
-            PrimaryButton(if (panel.clip == null) "Add" else "Save", {
-                prefs(ctx).edit().putString("voice", voice).apply()
-                player.stop()
-                ed.saySpeech(panel.clip, settings())
-                close()
-            }, modifier = Modifier.weight(1f), enabled = text.isNotBlank(), tag = "speech_add_button")
+                },
+                modifier = Modifier.weight(1f),
+                enabled = charCount > 0 && selectedVoice != null && !generatingTts && !insufficientCredits,
+                tag = "speech_add_button",
+            )
         }
-    }
-    val p = pkg
-    if (asking && p != null) {
-        DownloadDialog(
-            title = "Download natural voices?",
-            text = "Natural-sounding English voices (Kokoro, Apache licence). They're ${megabytes(p.missing.toLong())}, downloaded once from Hugging Face, then work offline.",
-            onDismiss = { asking = false },
-            onConfirm = {
-                asking = false
-                ModelDownloads.start(p)
-            },
-        )
     }
 }
