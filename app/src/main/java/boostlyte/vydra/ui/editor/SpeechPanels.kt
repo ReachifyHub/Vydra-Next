@@ -1,7 +1,12 @@
 package boostlyte.vydra.ui.editor
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.MediaPlayer
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -48,6 +53,7 @@ import boostlyte.vydra.core.CaptionLook
 import boostlyte.vydra.core.CaptionPosition
 import boostlyte.vydra.core.ModelPackage
 import boostlyte.vydra.core.SpeechSettings
+import boostlyte.vydra.core.WavParser
 import boostlyte.vydra.core.speechModels
 import boostlyte.vydra.engine.ModelDownloads
 import boostlyte.vydra.engine.megabytes
@@ -66,7 +72,6 @@ import boostlyte.vydra.ui.SliderRow
 import boostlyte.vydra.ui.ToolPanel
 import boostlyte.vydra.ui.glyph
 import java.io.File
-import java.io.FileInputStream
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -247,40 +252,263 @@ private fun DownloadDialog(title: String, text: String, onDismiss: () -> Unit, o
 
 /** Plays voice preview audio files (cached from Supabase Storage or generated via voice-preview). */
 private class VoicePreviewPlayer {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val lock = Any()
     private var player: MediaPlayer? = null
+    private var audioTrack: AudioTrack? = null
+    private var playThread: Thread? = null
+    private var sessionToken = 0L
+
+    @Volatile
+    private var stopped = false
 
     fun play(file: File, onFinished: () -> Unit, onError: (String) -> Unit) {
+        val token: Long
         stop()
+        synchronized(lock) {
+            sessionToken += 1L
+            token = sessionToken
+            stopped = false
+        }
+
+        if (!file.isFile || file.length() == 0L) {
+            deleteIfPreviewCache(file)
+            mainHandler.post {
+                onFinished()
+                onError("Voice preview audio file is empty.")
+            }
+            return
+        }
+
+        if (WavParser.isWaveFile(file)) {
+            playWaveFile(file, token, onFinished, onError)
+        } else {
+            playWithMediaPlayer(file, token, onFinished, onError)
+        }
+    }
+
+    private fun playWaveFile(
+        file: File,
+        token: Long,
+        onFinished: () -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        val thread = Thread(
+            {
+                var track: AudioTrack? = null
+                try {
+                    val bytes = file.readBytes()
+                    if (stopped || isStale(token)) return@Thread
+                    val decoded = WavParser.decodeToStereoFloat(bytes)
+                    if (decoded == null) {
+                        val meta = runCatching { WavParser.parseMetadata(file) }.getOrNull()
+                        if (meta != null && !WavParser.isUncompressedPcm(meta)) {
+                            // Compressed WAV (e.g. ADPCM): fall back to MediaPlayer on main thread.
+                            mainHandler.post {
+                                if (!stopped && !isStale(token)) {
+                                    playWithMediaPlayer(file, token, onFinished, onError)
+                                }
+                            }
+                        } else {
+                            deleteIfPreviewCache(file)
+                            postError(token, onFinished, onError, "Could not decode voice preview audio.")
+                        }
+                        return@Thread
+                    }
+
+                    val (sampleRate, stereo) = decoded
+                    val totalFrames = stereo.size / 2
+                    if (totalFrames <= 0) {
+                        deleteIfPreviewCache(file)
+                        postError(token, onFinished, onError, "Voice preview contained no audio frames.")
+                        return@Thread
+                    }
+
+                    val pcm = ShortArray(stereo.size) { idx ->
+                        (stereo[idx].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                    }
+                    val minBufBytes = AudioTrack.getMinBufferSize(
+                        sampleRate,
+                        AudioFormat.CHANNEL_OUT_STEREO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                    ).coerceAtLeast(4096)
+
+                    track = AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build(),
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                .build(),
+                        )
+                        .setBufferSizeInBytes(minBufBytes * 2)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+
+                    synchronized(lock) {
+                        if (stopped || isStale(token)) {
+                            runCatching { track.release() }
+                            return@Thread
+                        }
+                        audioTrack = track
+                    }
+
+                    track.play()
+                    var offset = 0
+                    while (!stopped && !isStale(token) && offset < pcm.size) {
+                        val count = minOf(4096, pcm.size - offset)
+                        val written = track.write(pcm, offset, count)
+                        if (written <= 0) break
+                        offset += written
+                    }
+
+                    if (!stopped && !isStale(token)) {
+                        val durationMs = ((totalFrames * 1000L) / sampleRate.coerceAtLeast(8000)) + 400L
+                        val deadline = System.currentTimeMillis() + durationMs
+                        while (!stopped && !isStale(token) && System.currentTimeMillis() < deadline) {
+                            val head = runCatching { track.playbackHeadPosition }.getOrDefault(totalFrames)
+                            if (head >= totalFrames) break
+                            try {
+                                Thread.sleep(30L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+
+                    if (!isStale(token)) {
+                        mainHandler.post {
+                            if (!isStale(token)) onFinished()
+                        }
+                    }
+                } catch (ex: Exception) {
+                    if (!stopped && !isStale(token)) {
+                        postError(
+                            token,
+                            onFinished,
+                            onError,
+                            ex.message ?: "Could not play voice preview.",
+                        )
+                    }
+                } finally {
+                    track?.let { t ->
+                        runCatching { t.pause() }
+                        runCatching { t.flush() }
+                        runCatching { t.stop() }
+                        runCatching { t.release() }
+                    }
+                    synchronized(lock) {
+                        if (audioTrack === track) audioTrack = null
+                        if (playThread === Thread.currentThread()) playThread = null
+                    }
+                }
+            },
+            "voice-preview-wav",
+        ).apply { isDaemon = true }
+
+        synchronized(lock) { playThread = thread }
+        thread.start()
+    }
+
+    private fun playWithMediaPlayer(
+        file: File,
+        token: Long,
+        onFinished: () -> Unit,
+        onError: (String) -> Unit,
+    ) {
         val mp = MediaPlayer()
         try {
-            FileInputStream(file).use { fis ->
-                mp.setDataSource(fis.fd)
-            }
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            mp.setDataSource(file.absolutePath)
             mp.setOnCompletionListener {
                 stop()
-                onFinished()
+                if (!isStale(token)) onFinished()
             }
             mp.setOnErrorListener { _, _, _ ->
+                deleteIfPreviewCache(file)
                 stop()
-                onFinished()
-                onError("Could not play voice preview.")
+                if (!isStale(token)) {
+                    onFinished()
+                    onError("Could not play voice preview.")
+                }
                 true
             }
             mp.prepare()
+            synchronized(lock) {
+                if (stopped || isStale(token)) {
+                    runCatching { mp.release() }
+                    return
+                }
+                player = mp
+            }
             mp.start()
-            player = mp
         } catch (ex: Exception) {
             runCatching { mp.release() }
-            onFinished()
-            onError(ex.message ?: "Could not play voice preview.")
+            deleteIfPreviewCache(file)
+            if (!isStale(token)) {
+                onFinished()
+                onError(ex.message ?: "Could not play voice preview.")
+            }
+        }
+    }
+
+    private fun isStale(token: Long): Boolean = synchronized(lock) { token != sessionToken }
+
+    private fun postError(
+        token: Long,
+        onFinished: () -> Unit,
+        onError: (String) -> Unit,
+        message: String,
+    ) {
+        mainHandler.post {
+            if (!isStale(token)) {
+                onFinished()
+                onError(message)
+            }
+        }
+    }
+
+    private fun deleteIfPreviewCache(file: File) {
+        if (file.parentFile?.name == "voice-samples") {
+            runCatching { file.delete() }
         }
     }
 
     fun stop() {
-        val p = player ?: return
-        player = null
-        runCatching { if (p.isPlaying) p.stop() }
-        runCatching { p.release() }
+        val p: MediaPlayer?
+        val track: AudioTrack?
+        val thread: Thread?
+        synchronized(lock) {
+            stopped = true
+            sessionToken += 1L
+            p = player
+            player = null
+            track = audioTrack
+            audioTrack = null
+            thread = playThread
+            playThread = null
+        }
+        p?.let {
+            runCatching { if (it.isPlaying) it.stop() }
+            runCatching { it.release() }
+        }
+        track?.let {
+            runCatching { it.pause() }
+            runCatching { it.flush() }
+            runCatching { it.stop() }
+        }
+        thread?.interrupt()
     }
 }
 

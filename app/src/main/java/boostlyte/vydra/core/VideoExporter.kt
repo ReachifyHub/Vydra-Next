@@ -148,7 +148,7 @@ object VideoExporter {
         var videoTrack = -1
         var audioTrack = -1
         var muxerStarted = false
-        var muxerStoppedCleanly = false
+        var muxerStopAttempted = false
         var wroteVideoSamples = 0
         var wroteAudioSamples = 0
         var lastVideoPtsUs = -1L
@@ -199,7 +199,12 @@ object VideoExporter {
             }
 
             fun tryStartMuxer() {
-                if (!muxerStarted && videoTrack >= 0 && audioTrack >= 0) {
+                if (!muxerStarted &&
+                    videoTrack >= 0 &&
+                    audioTrack >= 0 &&
+                    pendingSamples.any { it.isVideo } &&
+                    pendingSamples.any { !it.isVideo }
+                ) {
                     muxer.start()
                     muxerStarted = true
                     for (sample in pendingSamples) {
@@ -219,6 +224,7 @@ object VideoExporter {
                     copy.put(buf)
                     copy.flip()
                     pendingSamples.add(PendingSample(isVideo, copy, cloneInfo(info)))
+                    tryStartMuxer()
                 }
             }
 
@@ -336,23 +342,26 @@ object VideoExporter {
                     if (!vDone) drainVideo(signalEos = false, timeoutUs = 10_000L)
                     if (!aDone) pumpAudio(timeoutUs = 10_000L)
                 }
+                tryStartMuxer()
                 if (!muxerStarted) {
                     throw MobileException("Could not initialize video/audio tracks for export.")
                 }
                 if (wroteVideoSamples == 0 || wroteAudioSamples == 0) {
                     throw MobileException("Export produced an incomplete media stream.")
                 }
+                muxerStopAttempted = true
                 muxer.stop()
-                muxerStoppedCleanly = true
+                muxerStarted = false
             }
         } finally {
-            runCatching { eglSurface.release() }
-            runCatching { inputSurface.release() }
             runCatching { vCodec.stop() }
             runCatching { vCodec.release() }
+            runCatching { eglSurface.release() }
+            runCatching { inputSurface.release() }
             runCatching { aCodec.stop() }
             runCatching { aCodec.release() }
-            if (muxerStarted && !muxerStoppedCleanly && wroteVideoSamples > 0 && wroteAudioSamples > 0) {
+            if (muxerStarted && !muxerStopAttempted && wroteVideoSamples > 0 && wroteAudioSamples > 0) {
+                muxerStopAttempted = true
                 runCatching { muxer.stop() }
             }
             runCatching { muxer.release() }
@@ -501,7 +510,6 @@ private class EglBitmapSurface(
             }
             if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
             if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-            EGL14.eglTerminate(eglDisplay)
         }
         eglDisplay = EGL14.EGL_NO_DISPLAY
         eglContext = EGL14.EGL_NO_CONTEXT

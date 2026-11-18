@@ -114,6 +114,7 @@ object VideoProxyGenerator {
         var stThread: HandlerThread? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
+        var muxerStopAttempted = false
         var wroteVideoSamples = 0
 
         try {
@@ -210,6 +211,7 @@ object VideoProxyGenerator {
             }
 
             var videoTrack = -1
+            var pendingOutputFormat: MediaFormat? = null
             var inputDone = false
             var decoderDone = false
             var encoderDone = false
@@ -228,16 +230,22 @@ object VideoProxyGenerator {
                     val outIdx = enc.dequeueOutputBuffer(encInfo, timeoutUs)
                     when {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            if (videoTrack < 0) {
-                                videoTrack = mx.addTrack(enc.outputFormat)
-                                mx.start()
-                                muxerStarted = true
+                            if (videoTrack < 0 && pendingOutputFormat == null) {
+                                pendingOutputFormat = enc.outputFormat
                             }
                         }
                         outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
                         outIdx >= 0 -> {
                             val buf = enc.getOutputBuffer(outIdx)
-                            if (buf != null && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encInfo.size > 0 && muxerStarted) {
+                            if (buf != null && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encInfo.size > 0) {
+                                if (!muxerStarted) {
+                                    val fmt = pendingOutputFormat ?: enc.outputFormat
+                                    if (videoTrack < 0) {
+                                        videoTrack = mx.addTrack(fmt)
+                                    }
+                                    mx.start()
+                                    muxerStarted = true
+                                }
                                 buf.position(encInfo.offset)
                                 buf.limit(encInfo.offset + encInfo.size)
                                 val fixedPts = max(encInfo.presentationTimeUs, lastMuxedPtsUs + 1L)
@@ -329,6 +337,7 @@ object VideoProxyGenerator {
             if (isCancelled() || !muxerStarted || wroteVideoSamples == 0) {
                 return false
             }
+            muxerStopAttempted = true
             muxer.stop()
             muxerStarted = false
             val ok = tmpFile.isFile && tmpFile.length() > 1024L && tmpFile.renameTo(outFile)
@@ -349,7 +358,8 @@ object VideoProxyGenerator {
             runCatching { eglSurface?.release() }
             runCatching { encInputSurface?.release() }
 
-            if (muxerStarted) {
+            if (muxerStarted && !muxerStopAttempted && wroteVideoSamples > 0) {
+                muxerStopAttempted = true
                 runCatching { muxer?.stop() }
             }
             runCatching { muxer?.release() }
@@ -693,7 +703,6 @@ private class EglOesSurface(
             }
             if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
             if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-            EGL14.eglTerminate(eglDisplay)
         }
         eglDisplay = EGL14.EGL_NO_DISPLAY
         eglContext = EGL14.EGL_NO_CONTEXT

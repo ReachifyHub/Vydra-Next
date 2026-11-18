@@ -31,6 +31,16 @@ internal object WavParser {
             }
     }
 
+    fun isWaveBytes(bytes: ByteArray): Boolean =
+        bytes.size >= 12 && matchesTag(bytes, 0, "RIFF") && matchesTag(bytes, 8, "WAVE")
+
+    fun isWaveFile(file: File): Boolean {
+        if (!file.isFile || file.length() < 44L) return false
+        val head = ByteArray(12)
+        val n = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(0)
+        return n >= 12 && isWaveBytes(head)
+    }
+
     fun parseMetadata(file: File): WavMetadata? {
         if (!file.isFile || file.length() < 44L) return null
         val maxHeaderRead = min(file.length(), 1024L * 1024L).toInt()

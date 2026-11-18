@@ -191,4 +191,26 @@ class MediaFormatsAndWavParserTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun detectsWaveBytesAndMisnamedWaveFiles() {
+        val wav = buildWav(
+            listOf(
+                "fmt " to buildFmtPayload(audioFormat = 3, channels = 1, sampleRate = 24_000, bitsPerSample = 32),
+                "data" to ByteArray(4),
+            ),
+        )
+        assertTrue(WavParser.isWaveBytes(wav))
+        assertTrue(!WavParser.isWaveBytes("ID3\u0003\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000".toByteArray()))
+
+        val tmpDir = Files.createTempDirectory("vydra_is_wave_test").toFile()
+        try {
+            val misnamed = java.io.File(tmpDir, "preview.bin").apply { writeBytes(wav) }
+            val notWav = java.io.File(tmpDir, "other.wav").apply { writeBytes(ByteArray(64) { 0x22 }) }
+            assertTrue(WavParser.isWaveFile(misnamed))
+            assertTrue(!WavParser.isWaveFile(notWav))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

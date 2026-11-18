@@ -305,6 +305,7 @@ object MediaProber {
     fun probe(path: String): ProbedMedia {
         val f = File(path)
         if (!f.isFile) throw MobileException("The file could not be read.")
+        if (f.length() == 0L) throw MobileException("The file is empty.")
         val ext = f.extension.lowercase()
         val name = f.name
 
@@ -320,7 +321,7 @@ object MediaProber {
             }
         }
 
-        if (ext == "wav") {
+        if (ext == "wav" || WavParser.isWaveFile(f)) {
             WavParser.parseMetadata(f)?.let { meta ->
                 val ticks = (meta.durationSec * TPS).toLong().coerceAtLeast(0L)
                 return ProbedMedia(MediaKind.AUDIO, name, path, ticks, 0, 0, true)
@@ -413,11 +414,12 @@ internal class StreamingAudioSource(
     }
 
     private val file = File(path)
-    private val wavMeta: WavParser.WavMetadata? = if (file.extension.equals("wav", ignoreCase = true)) {
-        WavParser.parseMetadata(file)?.takeIf { WavParser.isUncompressedPcm(it) }
-    } else {
-        null
-    }
+    private val wavMeta: WavParser.WavMetadata? =
+        if (file.extension.equals("wav", ignoreCase = true) || WavParser.isWaveFile(file)) {
+            WavParser.parseMetadata(file)?.takeIf { WavParser.isUncompressedPcm(it) }
+        } else {
+            null
+        }
 
     private val wavTotalTargetFrames: Long = wavMeta?.let { m ->
         ((m.totalFrames.toDouble() / m.sampleRate.toDouble()) * targetRate).toLong().coerceAtLeast(0L)
@@ -512,6 +514,7 @@ internal class StreamingAudioSource(
 
     private fun ensureDecoderOpen(): Boolean {
         if (extractor != null && (isRawPcm || codec != null)) return true
+        if (!file.isFile || file.length() == 0L) return false
         val ex = MediaExtractor()
         try {
             ex.setDataSource(path)
@@ -796,14 +799,14 @@ private fun computeAudioPeaksStreaming(
 ): List<Float> {
     if (buckets <= 0 || toTick <= fromTick) return List(buckets) { 0f }
     val file = File(path)
-    if (!file.isFile) return List(buckets) { 0f }
+    if (!file.isFile || file.length() == 0L) return List(buckets) { 0f }
 
     val fromSec = (fromTick.toDouble() / TPS).coerceAtLeast(0.0)
     val toSec = (toTick.toDouble() / TPS).coerceAtLeast(fromSec + 1e-4)
     val spanSec = toSec - fromSec
     val peaks = FloatArray(buckets)
 
-    if (file.extension.equals("wav", ignoreCase = true)) {
+    if (file.extension.equals("wav", ignoreCase = true) || WavParser.isWaveFile(file)) {
         WavParser.parseMetadata(file)?.takeIf { WavParser.isUncompressedPcm(it) }?.let { meta ->
             val totalFrames = meta.totalFrames
             val f0 = (fromSec * meta.sampleRate).toLong().coerceIn(0L, totalFrames)

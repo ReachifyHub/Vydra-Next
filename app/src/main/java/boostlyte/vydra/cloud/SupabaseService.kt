@@ -468,12 +468,12 @@ class SupabaseService(context: Context) {
                 ) {
                     return@runCatching VoicePreviewResult.Error("Unsupported voice preview MIME type: $normalizedMime.")
                 }
-                val ext = supportedAudioExtensionForMimeType(normalizedMime)
-                    ?: detectAudioExtension("", bytes)
-                    ?: return@runCatching VoicePreviewResult.Error("Unsupported voice preview audio format.")
                 if (looksLikeTextPayload(bytes)) {
                     return@runCatching VoicePreviewResult.Error("Voice preview returned invalid audio data.")
                 }
+                val ext = detectAudioExtensionFromBytes(bytes)
+                    ?: supportedAudioExtensionForMimeType(normalizedMime)
+                    ?: return@runCatching VoicePreviewResult.Error("Unsupported voice preview audio format.")
                 val playableExt = resolvePlayableExtension(ext, bytes)
                 val target = previewCacheFile(cacheDir, voice.id, "direct_${voice.id}.$playableExt", playableExt)
                 writeAtomic(target, bytes)
@@ -499,8 +499,11 @@ class SupabaseService(context: Context) {
                 val decoded = runCatching { Base64.decode(cleanB64, Base64.DEFAULT) }.getOrNull()
                     ?.takeIf { it.isNotEmpty() }
                     ?: return@runCatching VoicePreviewResult.Error("Invalid base64 voice preview audio.")
-                val ext = declaredExt
-                    ?: detectAudioExtension("", decoded)
+                if (looksLikeTextPayload(decoded)) {
+                    return@runCatching VoicePreviewResult.Error("Voice preview returned invalid audio data.")
+                }
+                val ext = detectAudioExtensionFromBytes(decoded)
+                    ?: declaredExt
                     ?: return@runCatching VoicePreviewResult.Error("Unsupported voice preview audio format.")
                 val playableExt = resolvePlayableExtension(ext, decoded)
                 val cacheKey = parsed.samplePath ?: parsed.sampleUrl ?: "b64_${voice.id}.$playableExt"
@@ -520,19 +523,33 @@ class SupabaseService(context: Context) {
                 buildVoiceSampleUrl(status.url, path, authenticated = false)
             } ?: return@runCatching VoicePreviewResult.Error("Voice preview did not return a playable sample URL.")
 
-            if (declaredExt != null) {
-                val candidateExts = if (declaredExt == "opus") listOf("ogg", "opus") else listOf(declaredExt)
-                val existingFile = candidateExts
-                    .map { previewCacheFile(cacheDir, voice.id, targetUrl, it) }
-                    .firstOrNull { it.isFile && it.length() > 0L && !looksLikeTextPayload(it.readBytes().take(64).toByteArray()) }
-                if (existingFile != null) {
-                    return@runCatching VoicePreviewResult.Ready(
-                        file = existingFile,
-                        generated = wasUncached,
-                        samplePath = parsed.samplePath ?: voice.samplePath,
-                        contentType = declaredMime,
-                    )
+            val cacheExts = listOfNotNull(
+                declaredExt,
+                if (declaredExt == "opus") "ogg" else null,
+                "wav",
+                "mp3",
+                "ogg",
+                "m4a",
+                "flac",
+            ).distinct()
+            var existingFile: File? = null
+            for (extCandidate in cacheExts) {
+                val candidate = previewCacheFile(cacheDir, voice.id, targetUrl, extCandidate)
+                if (!candidate.exists()) continue
+                if (isValidCachedAudioFile(candidate)) {
+                    existingFile = candidate
+                    break
+                } else {
+                    runCatching { candidate.delete() }
                 }
+            }
+            if (existingFile != null) {
+                return@runCatching VoicePreviewResult.Ready(
+                    file = existingFile,
+                    generated = wasUncached,
+                    samplePath = parsed.samplePath ?: voice.samplePath,
+                    contentType = declaredMime,
+                )
             }
 
             var downloaded = downloadUrl(targetUrl, status.url, key, accessToken = session?.accessToken)
@@ -554,16 +571,15 @@ class SupabaseService(context: Context) {
             if (looksLikeTextPayload(downloaded.bytes)) {
                 return@runCatching VoicePreviewResult.Error("Voice preview URL did not return audio data.")
             }
-            val bytesExt = detectAudioExtension("", downloaded.bytes)
             if (declaredMime == null && httpMime != null && !isGenericBinaryMime(httpMime) &&
                 supportedAudioExtensionForMimeType(httpMime) == null
             ) {
                 return@runCatching VoicePreviewResult.Error("Unsupported voice preview MIME type: $httpMime.")
             }
 
-            val ext = declaredExt
+            val ext = detectAudioExtensionFromBytes(downloaded.bytes)
+                ?: declaredExt
                 ?: supportedAudioExtensionForMimeType(httpMime)
-                ?: bytesExt
                 ?: detectAudioExtension("", downloaded.bytes, targetUrl)
                 ?: return@runCatching VoicePreviewResult.Error("Unsupported voice preview audio format.")
             val playableExt = resolvePlayableExtension(ext, downloaded.bytes)
@@ -1073,23 +1089,54 @@ class SupabaseService(context: Context) {
             return first == '{'.code.toByte() || first == '<'.code.toByte() || first == '['.code.toByte()
         }
 
-        internal fun detectAudioExtension(
-            contentType: String,
-            bytes: ByteArray,
-            pathHint: String = "",
-        ): String? {
-            supportedAudioExtensionForMimeType(contentType)?.let { return it }
+        internal fun isValidCachedAudioFile(file: File): Boolean {
+            if (!file.isFile || file.length() < 12L) return false
+            val head = ByteArray(32)
+            val n = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(0)
+            if (n < 12) return false
+            val slice = if (n == head.size) head else head.copyOf(n)
+            if (looksLikeTextPayload(slice)) return false
+            return detectAudioExtensionFromBytes(slice) != null
+        }
+
+        internal fun detectAudioExtensionFromBytes(bytes: ByteArray): String? {
             if (bytes.size >= 4) {
                 val b0 = bytes[0].toInt() and 0xFF
                 val b1 = bytes[1].toInt() and 0xFF
                 val b2 = bytes[2].toInt() and 0xFF
                 val b3 = bytes[3].toInt() and 0xFF
-                if (b0 == 'R'.code && b1 == 'I'.code && b2 == 'F'.code && b3 == 'F'.code) return "wav"
+                if (b0 == 'R'.code && b1 == 'I'.code && b2 == 'F'.code && b3 == 'F'.code) {
+                    val isWave = bytes.size < 12 || (
+                        bytes[8] == 'W'.code.toByte() &&
+                            bytes[9] == 'A'.code.toByte() &&
+                            bytes[10] == 'V'.code.toByte() &&
+                            bytes[11] == 'E'.code.toByte()
+                        )
+                    if (isWave) return "wav"
+                }
                 if (b0 == 'I'.code && b1 == 'D'.code && b2 == '3'.code) return "mp3"
                 if (b0 == 0xFF && (b1 and 0xE0) == 0xE0) return "mp3"
                 if (b0 == 'O'.code && b1 == 'g'.code && b2 == 'g'.code && b3 == 'S'.code) return "ogg"
                 if (b0 == 'f'.code && b1 == 'L'.code && b2 == 'a'.code && b3 == 'C'.code) return "flac"
+                if (bytes.size >= 8 &&
+                    bytes[4] == 'f'.code.toByte() &&
+                    bytes[5] == 't'.code.toByte() &&
+                    bytes[6] == 'y'.code.toByte() &&
+                    bytes[7] == 'p'.code.toByte()
+                ) {
+                    return "m4a"
+                }
             }
+            return null
+        }
+
+        internal fun detectAudioExtension(
+            contentType: String,
+            bytes: ByteArray,
+            pathHint: String = "",
+        ): String? {
+            detectAudioExtensionFromBytes(bytes)?.let { return it }
+            supportedAudioExtensionForMimeType(contentType)?.let { return it }
             val cleanHint = pathHint.substringBefore('?').substringAfterLast('.', "").lowercase(Locale.US)
             if (cleanHint in setOf("wav", "mp3", "ogg", "oga", "opus", "m4a", "aac", "flac")) return cleanHint
             return null

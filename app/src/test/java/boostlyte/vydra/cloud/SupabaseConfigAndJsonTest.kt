@@ -150,6 +150,37 @@ class SupabaseConfigAndJsonTest {
         assertEquals("wav", SupabaseService.detectAudioExtension("application/octet-stream", "RIFF1234".toByteArray()))
         assertEquals("mp3", SupabaseService.detectAudioExtension("application/octet-stream", "ID3\u0003\u0000".toByteArray()))
         assertEquals("ogg", SupabaseService.detectAudioExtension("", "OggS\u0000".toByteArray()))
+        assertEquals("m4a", SupabaseService.detectAudioExtension("", byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())))
+        assertEquals("flac", SupabaseService.detectAudioExtension("", "fLaC\u0000".toByteArray()))
+        assertEquals("wav", SupabaseService.detectAudioExtension("audio/mpeg", "RIFF\u0024\u0000\u0000\u0000WAVEfmt ".toByteArray()))
+        assertEquals(null, SupabaseService.detectAudioExtensionFromBytes("corrupt-data-1234".toByteArray()))
+    }
+
+    @Test
+    fun cachedAudioValidationRejectsEmptyTextAndCorruptFiles() {
+        val dir = java.nio.file.Files.createTempDirectory("vydra_cache_validation_test").toFile()
+        try {
+            val emptyFile = java.io.File(dir, "empty.wav").apply { writeBytes(ByteArray(0)) }
+            assertFalse(SupabaseService.isValidCachedAudioFile(emptyFile))
+
+            val jsonFile = java.io.File(dir, "err.wav").apply { writeText("""{"error":"not audio"}""") }
+            assertFalse(SupabaseService.isValidCachedAudioFile(jsonFile))
+
+            val corruptFile = java.io.File(dir, "corrupt.mp3").apply { writeBytes(ByteArray(64) { 0x11 }) }
+            assertFalse(SupabaseService.isValidCachedAudioFile(corruptFile))
+
+            val validWav = java.io.File(dir, "valid.wav").apply {
+                writeBytes("RIFF\u0024\u0000\u0000\u0000WAVEfmt ".toByteArray())
+            }
+            assertTrue(SupabaseService.isValidCachedAudioFile(validWav))
+
+            val validMp3 = java.io.File(dir, "valid.mp3").apply {
+                writeBytes("ID3\u0003\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000".toByteArray())
+            }
+            assertTrue(SupabaseService.isValidCachedAudioFile(validMp3))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test
