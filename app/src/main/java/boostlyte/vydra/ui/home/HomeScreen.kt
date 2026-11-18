@@ -149,7 +149,6 @@ fun HomeScreen(vm: AppViewModel) {
 
 @Composable
 private fun HomeTopBar(vm: AppViewModel) {
-    var menu by remember { mutableStateOf(false) }
     val profile = vm.accountState.profile
     Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp).testTag("home_screen_top_bar"), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
@@ -186,16 +185,6 @@ private fun HomeTopBar(vm: AppViewModel) {
                 tint = Fc.Icon,
                 modifier = Modifier.testTag("home_profile_button"),
             )
-        }
-        Box {
-            FcIconButton(LucideIcons.Ellipsis.glyph(), "More options", { menu = true }, size = 48.dp, modifier = Modifier.testTag("more_options"))
-            DropdownMenu(menu, { menu = false }, containerColor = Fc.Panel, shape = RoundedCornerShape(12.dp)) {
-                DropdownMenuItem(
-                    text = { Text("Settings", style = FcType.Label, color = Fc.Body) },
-                    leadingIcon = { GlyphIcon(LucideIcons.Settings.glyph(), Fc.Icon, size = 20.dp) },
-                    onClick = { menu = false; vm.show(Screen.Settings) },
-                )
-            }
         }
     }
 }
