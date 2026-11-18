@@ -176,6 +176,8 @@ fun LicencesScreen(vm: AppViewModel) {
     Page("Open-source licences", { vm.back() }, "screen_licences") {
         val parts = listOf(
             "Vydra engine" to "MIT OR Apache-2.0, the Vydra contributors",
+            "ONNX Runtime (captions engine)" to "MIT, Microsoft Corporation",
+            "Whisper speech models (optional download)" to "MIT, OpenAI",
             "Inter (UI font)" to "SIL Open Font License 1.1, the Inter Project Authors",
             "Lucide (icons)" to "ISC, Lucide Contributors",
             "AndroidX, Jetpack Compose, Kotlin coroutines" to "Apache-2.0",

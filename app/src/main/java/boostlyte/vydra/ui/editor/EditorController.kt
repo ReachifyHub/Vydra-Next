@@ -25,11 +25,13 @@ import boostlyte.vydra.core.SpeechSettings
 import boostlyte.vydra.core.TextStyle
 import boostlyte.vydra.core.TimelineInfo
 import boostlyte.vydra.core.TransitionInfo
+import boostlyte.vydra.core.VideoProxyGenerator
 import boostlyte.vydra.engine.Engine
 import boostlyte.vydra.engine.ProjectEntry
 import boostlyte.vydra.engine.Projects
 import boostlyte.vydra.engine.intoBitmap
 import boostlyte.vydra.engine.userMessage
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -75,7 +77,7 @@ interface EditorHost {
     fun requestMicrophone(onGranted: () -> Unit)
 }
 
-enum class PickKind { PhotosAndVideos, FilesVisual, FilesAudio, ReplaceVisual, ExtractAudioVideo }
+enum class PickKind { PhotosAndVideos, FilesVisual, FolderVisual, FilesAudio, ReplaceVisual, ExtractAudioVideo }
 
 /**
  * The open project in the editor: the timeline as the engine last reported it, the playhead,
@@ -117,6 +119,9 @@ class EditorController(
     /** Busy with something the user waits for (importing media). */
     var busy by mutableStateOf<String?>(null)
         private set
+    /** Background editing proxies are currently being prepared for smoother preview. */
+    var optimizingPreview by mutableStateOf(false)
+        private set
     /** Text being typed for a new text clip (shown on the preview until it is added). */
     var typing by mutableStateOf("")
     /** A clip is being dragged or trimmed: tools wait. */
@@ -127,6 +132,8 @@ class EditorController(
     private val player = Player()
     private var playJob: Job? = null
     private var saveJob: Job? = null
+    private var proxyJob: Job? = null
+    private val proxyDispatcher = Dispatchers.IO.limitedParallelism(1)
     private var lastSaved = -1L
 
     /** The preview's longest side in pixels (set by the preview from its size). */
@@ -194,6 +201,7 @@ class EditorController(
         if (fresh) save()
         lastSaved = t.revision.toLong()
         requestFrame(playhead, draft = false)
+        scheduleProxies()
     }
 
     private suspend fun refreshStatus() {
@@ -259,6 +267,7 @@ class EditorController(
     /** Save and make the poster for Home (the first frame). */
     suspend fun close() {
         stop()
+        cancelProxies()
         captionJob?.let { job -> runCatching { engine.command { cancelCaptions(job) } } }
         saveJob?.cancel()
         save()
@@ -266,6 +275,62 @@ class EditorController(
         media.release()
         // the natural voices' model and export buffers aren't needed on Home
         withContext(Dispatchers.IO) { runCatching { boostlyte.vydra.core.trimMemory() } }
+    }
+
+    fun scheduleProxies() {
+        if (proxyJob?.isActive == true) return
+        proxyJob = scope.launch {
+            val profile = VideoProxyGenerator.profileForDevice(projects.appContext)
+            val skippedOrFailed = HashSet<ULong>()
+            var updatedAny = false
+            try {
+                while (isActive) {
+                    val pending = runCatching { engine.command { videoItemsForProxy() } }.getOrDefault(emptyList())
+                    val proxyDir = project.proxyDir
+                    val next = pending.firstOrNull { (id, srcPath) ->
+                        if (id in skippedOrFailed) return@firstOrNull false
+                        val outFile = File(proxyDir, "proxy_${id}.mp4")
+                        if (outFile.isFile && outFile.length() > 1024L) {
+                            true
+                        } else {
+                            VideoProxyGenerator.shouldCreateProxy(srcPath, profile)
+                        }
+                    } ?: break
+
+                    optimizingPreview = true
+                    val (itemId, srcPath) = next
+                    val outFile = File(proxyDir, "proxy_${itemId}.mp4")
+                    val ready = withContext(proxyDispatcher) {
+                        if (outFile.isFile && outFile.length() > 1024L) {
+                            true
+                        } else {
+                            VideoProxyGenerator.generateProxy(srcPath, outFile, profile) { !isActive }
+                        }
+                    }
+                    if (!isActive) break
+                    if (ready && outFile.isFile) {
+                        val changed = runCatching { engine.command { setProxyPath(itemId, outFile.absolutePath) } }.getOrDefault(false)
+                        if (changed) {
+                            updatedAny = true
+                            refresh()
+                        } else {
+                            skippedOrFailed += itemId
+                        }
+                    } else {
+                        skippedOrFailed += itemId
+                    }
+                }
+            } finally {
+                optimizingPreview = false
+                if (updatedAny) save()
+            }
+        }
+    }
+
+    fun cancelProxies() {
+        proxyJob?.cancel()
+        proxyJob = null
+        optimizingPreview = false
     }
 
     // ---- editing ----
@@ -461,6 +526,7 @@ class EditorController(
                     }
                     if (paths.size < uris.size) host.tell("Some files couldn't be added.")
                     scope.launch(Dispatchers.IO) { boostlyte.vydra.core.RenderCaches.prewarmAudio(paths, 48_000) }
+                    if (!audio) scheduleProxies()
                 }
                 refresh()
             } catch (e: Exception) {
@@ -481,6 +547,7 @@ class EditorController(
                     val path = withContext(Dispatchers.IO) { projects.importUri(project, u).absolutePath }
                     engine.command { replace(c.id, path) }
                     scope.launch(Dispatchers.IO) { boostlyte.vydra.core.RenderCaches.prewarmAudio(listOf(path), 48_000) }
+                    scheduleProxies()
                     refresh()
                 } catch (e: Exception) {
                     host.tell(e.userMessage)
@@ -726,6 +793,7 @@ class EditorController(
 
     fun export() {
         stop()
+        cancelProxies()
         val d = duration
         if (d < frameTicks * 5) {
             host.tell("Add at least a few frames to the timeline to export.")

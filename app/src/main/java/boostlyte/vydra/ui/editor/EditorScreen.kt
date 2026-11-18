@@ -393,6 +393,19 @@ private fun Preview(ed: EditorController, modifier: Modifier) {
                     drawPath(path, Color.White, style = Stroke(2.dp.toPx()))
                 }
             }
+            if (ed.optimizingPreview) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .clip(CircleShape)
+                        .background(Fc.Layer1.copy(alpha = 0.78f))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .testTag("editor_proxy_badge"),
+                ) {
+                    Text("Optimizing preview…", style = FcType.Badge, color = Fc.Title)
+                }
+            }
         }
     }
 }

@@ -8,6 +8,7 @@ import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.exifinterface.media.ExifInterface
@@ -33,11 +34,13 @@ data class ProjectEntry(
     val projectFile: File get() = File(dir, PROJECT_FILE)
     val poster: File get() = File(dir, POSTER_FILE)
     val mediaDir: File get() = File(dir, MEDIA_DIR)
+    val proxyDir: File get() = File(dir, PROXY_DIR)
 
     companion object {
         const val PROJECT_FILE = "project.fcproj"
         const val POSTER_FILE = "poster.jpg"
         const val MEDIA_DIR = "media"
+        const val PROXY_DIR = "proxies"
         const val META_FILE = "meta.json"
     }
 }
@@ -48,6 +51,7 @@ data class ProjectEntry(
  * files it uses (so a project keeps working when the originals move).
  */
 class Projects(private val context: Context) {
+    val appContext: Context get() = context.applicationContext
     private val root = File(context.filesDir, "projects").apply { mkdirs() }
 
     /** Every project, last opened first. */
@@ -161,6 +165,41 @@ class Projects(private val context: Context) {
         }
     }
 
+    fun listVisualFolderUris(treeUri: Uri): List<Uri> {
+        val resolver = context.contentResolver
+        val treeDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return emptyList()
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        val found = mutableListOf<Pair<String, Uri>>()
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                val docId = if (idIdx >= 0) cursor.getString(idIdx) else continue
+                val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: docId.substringAfterLast('/')
+                val mime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null).orEmpty()
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                val resolvedMime = if (mime.startsWith("image/") || mime.startsWith("video/")) {
+                    mime
+                } else {
+                    val ext = name.substringAfterLast('.', "").lowercase()
+                    MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext).orEmpty()
+                }
+                val isVisual = resolvedMime.startsWith("image/") || resolvedMime.startsWith("video/") ||
+                    name.substringAfterLast('.', "").lowercase() in VISUAL_EXTENSIONS
+                if (!isVisual) continue
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                found += name to docUri
+            }
+        }
+        return found.sortedWith { a, b -> NaturalSort.compare(a.first, b.first) }.map { it.second }
+    }
+
     /**
      * Copy a picked file into [p]'s media folder and return its path. Pictures are decoded (which
      * applies their orientation and reads HEIC), scaled down to at most [MAX_STILL] pixels on the
@@ -223,12 +262,16 @@ class Projects(private val context: Context) {
     companion object {
         /** The longest side a picture is kept at. */
         const val MAX_STILL = 4096
+        private val VISUAL_EXTENSIONS = setOf(
+            "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif",
+            "mp4", "mov", "mkv", "webm", "3gp", "m4v", "avi",
+        )
 
         fun displayName(resolver: ContentResolver, uri: Uri): String {
             val n = runCatching {
                 resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
             }.getOrNull()
-            return n ?: uri.lastPathSegment?.substringAfterLast('/') ?: "media"
+            return n ?: uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "media"
         }
 
         fun safeName(name: String): String {

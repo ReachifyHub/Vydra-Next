@@ -25,7 +25,9 @@ import boostlyte.vydra.ui.PickRequest
 import boostlyte.vydra.ui.Screen
 import boostlyte.vydra.ui.VydraTheme
 import boostlyte.vydra.ui.editor.PickKind
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
@@ -36,6 +38,7 @@ class MainActivity : ComponentActivity() {
     private val pickVisual = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(100)) { deliver(it) }
     private val pickOneVisual = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { deliver(listOfNotNull(it)) }
     private val openDocuments = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { deliver(it) }
+    private val openDocumentTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { deliverFolder(it) }
     private val mic = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         val run = micGranted
         micGranted = null
@@ -97,8 +100,23 @@ class MainActivity : ComponentActivity() {
                 PickKind.ReplaceVisual -> pickOneVisual.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                 PickKind.ExtractAudioVideo -> pickOneVisual.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
                 PickKind.FilesVisual -> openDocuments.launch(arrayOf("image/*", "video/*"))
+                PickKind.FolderVisual -> openDocumentTree.launch(null)
                 PickKind.FilesAudio -> openDocuments.launch(arrayOf("audio/*"))
             }
+        }
+    }
+
+    private fun deliverFolder(treeUri: Uri?) {
+        if (treeUri == null) {
+            deliver(emptyList())
+            return
+        }
+        lifecycleScope.launch {
+            val uris = withContext(Dispatchers.IO) {
+                runCatching { vm.projects.listVisualFolderUris(treeUri) }.getOrDefault(emptyList())
+            }
+            if (uris.isEmpty()) vm.tell("No images or videos were found in that folder.")
+            deliver(uris)
         }
     }
 

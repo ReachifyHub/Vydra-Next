@@ -87,12 +87,22 @@ private fun modelLabel(id: String) = if (id == "whisper-tiny") "Faster" else "Mo
 
 private fun prefs(ctx: Context) = ctx.getSharedPreferences("speech", Context.MODE_PRIVATE)
 
+private fun defaultSpeechModel(ctx: Context): String {
+    val p = prefs(ctx)
+    p.getString("model", null)?.let { return it }
+    val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+    val memInfo = android.app.ActivityManager.MemoryInfo()
+    am?.getMemoryInfo(memInfo)
+    val lowRam = am?.isLowRamDevice == true || (memInfo.totalMem in 1L until 4_000_000_000L)
+    return if (lowRam) "whisper-tiny" else "whisper-base"
+}
+
 /** Captions: made on the phone from what is said, then their size, place and box. */
 @Composable
 fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
     var models by remember { mutableStateOf<List<ModelPackage>>(emptyList()) }
-    var model by remember { mutableStateOf(prefs(ctx).getString("model", "whisper-base") ?: "whisper-base") }
+    var model by remember { mutableStateOf(defaultSpeechModel(ctx)) }
     var language by remember { mutableStateOf(prefs(ctx).getString("language", "auto") ?: "auto") }
     var asking by remember { mutableStateOf<ModelPackage?>(null) }
     val download = ModelDownloads.state

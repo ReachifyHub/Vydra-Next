@@ -122,6 +122,7 @@ private fun addAudioTools(ed: EditorController) = listOf(
 
 private fun filesTools(ed: EditorController) = listOf(
     Tool("editor_tool_files_visual", "Images and videos", LucideIcons.Images.glyph()) { ed.addMedia(PickKind.FilesVisual) },
+    Tool("editor_tool_files_folder", "Import folder", LucideIcons.FolderOpen.glyph()) { ed.addMedia(PickKind.FolderVisual) },
     Tool("editor_tool_files_audio", "Audio", LucideIcons.Music.glyph()) { ed.addMedia(PickKind.FilesAudio) },
 )
 

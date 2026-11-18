@@ -90,16 +90,14 @@ object ModelDownloads {
             var have = part.length()
             done += have
             state = state?.copy(done = done)
-            val conn = (URL(f.url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 20_000
-                readTimeout = 30_000
-                instanceFollowRedirects = true
-                if (have > 0) setRequestProperty("Range", "bytes=$have-")
-            }
+            val opened = openWithRedirects(f.url, have)
+            val conn = opened.conn
             try {
-                val code = conn.responseCode
+                val code = opened.code
                 val append = code == HttpURLConnection.HTTP_PARTIAL && have > 0
-                if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) throw IOException("The download failed (HTTP $code). Try again later.")
+                if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
+                    throw IOException("The download failed (HTTP $code). Try again later.")
+                }
                 if (!append && have > 0) {
                     // the server started over: so do we
                     done -= have
@@ -132,6 +130,35 @@ object ModelDownloads {
             }
             if (!part.renameTo(target)) throw IOException("${f.name} couldn't be saved.")
         }
+    }
+
+    private data class OpenedConnection(val conn: HttpURLConnection, val code: Int)
+
+    private fun openWithRedirects(initialUrl: String, rangeStart: Long): OpenedConnection {
+        var current = URL(initialUrl)
+        for (hop in 0 until 8) {
+            val conn = (current.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20_000
+                readTimeout = 30_000
+                instanceFollowRedirects = false
+                if (rangeStart > 0) setRequestProperty("Range", "bytes=$rangeStart-")
+            }
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 ||
+                code == 308
+            ) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw IOException("Redirect without location header.")
+                current = URL(current, loc)
+                continue
+            }
+            return OpenedConnection(conn, code)
+        }
+        throw IOException("Too many download redirects.")
     }
 }
 

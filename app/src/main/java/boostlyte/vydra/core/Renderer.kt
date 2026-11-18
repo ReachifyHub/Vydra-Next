@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -19,6 +20,7 @@ import kotlin.math.roundToLong
 class Renderer(
     private val snapshot: ProjectSnapshot,
     private val rev: Long,
+    private val useProxy: Boolean = true,
 ) {
     fun revision(): ULong = rev.toULong()
 
@@ -69,7 +71,7 @@ class Renderer(
         val side = maxSide.toInt().coerceIn(32, 512)
         val srcBmp: Bitmap? = when (rec.kind) {
             ClipKind.IMAGE -> RenderCaches.getStillBitmap(rec.path, side)
-            ClipKind.VIDEO -> RenderCaches.getVideoFrame(rec.path, time, side, draft = true)
+            ClipKind.VIDEO -> RenderCaches.getVideoFrame(resolveVideoPath(rec, draft = true), time, side, draft = true)
             else -> null
         }
         if (srcBmp == null) {
@@ -369,13 +371,20 @@ class Renderer(
         drawClipTransformed(canvas, c, time, outW, outH, sx, draft)
     }
 
+    private fun resolveVideoPath(item: MediaItemRecord, draft: Boolean): String {
+        if (useProxy && draft && item.proxyPath.isNotEmpty() && File(item.proxyPath).isFile) {
+            return item.proxyPath
+        }
+        return item.path
+    }
+
     private fun loadClipSourceBitmap(c: ClipRecord, time: Long, maxSide: Int, draft: Boolean): Bitmap? {
         val item = snapshot.items[c.itemId]
         return when (c.kind) {
             ClipKind.BLANK -> Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).also { Canvas(it).drawColor(Color.BLACK) }
             ClipKind.IMAGE -> {
                 if (c.frameHold != null && item != null) {
-                    RenderCaches.getVideoFrame(item.path, c.frameHold!!, maxSide, draft)
+                    RenderCaches.getVideoFrame(resolveVideoPath(item, draft), c.frameHold!!, maxSide, draft)
                 } else if (item != null) {
                     RenderCaches.getStillBitmap(item.path, maxSide)
                 } else null
@@ -384,7 +393,7 @@ class Renderer(
                 if (item == null || item.path.isEmpty()) return null
                 val rel = (time - c.start).coerceAtLeast(0L)
                 val srcTime = c.sourceIn + (rel * abs(c.speed)).roundToLong()
-                RenderCaches.getVideoFrame(item.path, srcTime, maxSide, draft)
+                RenderCaches.getVideoFrame(resolveVideoPath(item, draft), srcTime, maxSide, draft)
             }
             else -> null
         }

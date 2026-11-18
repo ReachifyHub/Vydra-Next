@@ -43,7 +43,7 @@ import kotlinx.coroutines.withContext
 enum class Screen { Home, Editor, Export, Settings, About, Licences }
 
 /** How a new project starts. */
-enum class NewProject { PhotoLibrary, Files, Blank, ExtractAudio }
+enum class NewProject { PhotoLibrary, Files, Folder, Blank, ExtractAudio }
 
 /** A request for the activity: show a picker and hand back what was chosen. */
 data class PickRequest(val kind: PickKind, val onPicked: (List<Uri>) -> Unit)
@@ -161,13 +161,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                 val p = withContext(Dispatchers.IO) { projects.create(projects.todaysName(), w, h) }
                 open(e, p, fresh = true)
             }
-            NewProject.PhotoLibrary, NewProject.Files -> pick(if (how == NewProject.PhotoLibrary) PickKind.PhotosAndVideos else PickKind.FilesVisual) { uris ->
-                if (uris.isEmpty()) return@pick
-                viewModelScope.launch {
-                    val (w, h) = withContext(Dispatchers.IO) { frameFor(uris.first()) }
-                    val p = withContext(Dispatchers.IO) { projects.create(projects.todaysName(), w, h) }
-                    open(e, p, fresh = true)
-                    editor?.importAndAdd(uris, audio = false, first = true)
+            NewProject.PhotoLibrary, NewProject.Files, NewProject.Folder -> {
+                val pickKind = when (how) {
+                    NewProject.PhotoLibrary -> PickKind.PhotosAndVideos
+                    NewProject.Files -> PickKind.FilesVisual
+                    NewProject.Folder -> PickKind.FolderVisual
+                    else -> PickKind.PhotosAndVideos
+                }
+                pick(pickKind) { uris ->
+                    if (uris.isEmpty()) return@pick
+                    viewModelScope.launch {
+                        val (w, h) = withContext(Dispatchers.IO) { frameFor(uris.first()) }
+                        val p = withContext(Dispatchers.IO) { projects.create(projects.todaysName(), w, h) }
+                        open(e, p, fresh = true)
+                        editor?.importAndAdd(uris, audio = false, first = true)
+                    }
                 }
             }
             NewProject.ExtractAudio -> pick(PickKind.ExtractAudioVideo) { uris ->
@@ -347,6 +355,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         if (ed != null && job != null) viewModelScope.launch { runCatching { ed.engine.command { cancelExport(job) } } }
         exportJob?.cancel()
         exportPhase = ExportPhase.Settings
+        editor?.scheduleProxies()
     }
 
     /** Copy the finished video into the phone's Movies folder; returns its address and whether it is in public Movies. */
@@ -421,5 +430,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
     fun finishExport() {
         exportPhase = ExportPhase.Settings
         screen = if (editor != null) Screen.Editor else Screen.Home
+        editor?.scheduleProxies()
     }
 }

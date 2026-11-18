@@ -16,6 +16,7 @@ data class MediaItemRecord(
     val name: String,
     val kind: ClipKind, // VIDEO, IMAGE, AUDIO, BLANK, TEXT
     val path: String = "",
+    val proxyPath: String = "",
     val durationTicks: Long = 0L,
     val width: Int = 0,
     val height: Int = 0,
@@ -239,6 +240,21 @@ class ProjectStore {
         return entry.label
     }
 
+    fun updateProxyPath(itemId: Long, proxyPath: String): Boolean {
+        val cur = snapshot.items[itemId] ?: return false
+        if (cur.proxyPath == proxyPath) return false
+        snapshot.items[itemId] = cur.copy(proxyPath = proxyPath)
+        for (entry in undoStack) {
+            entry.before.items[itemId]?.let { entry.before.items[itemId] = it.copy(proxyPath = proxyPath) }
+        }
+        for (entry in redoStack) {
+            entry.before.items[itemId]?.let { entry.before.items[itemId] = it.copy(proxyPath = proxyPath) }
+        }
+        revision++
+        dirty = true
+        return true
+    }
+
     fun findClip(clipId: Long): ClipLocation? {
         for ((vi, lane) in snapshot.videoLanes.withIndex()) {
             val c = lane.clips.firstOrNull { it.id == clipId }
@@ -336,6 +352,7 @@ class ProjectStore {
             name = name,
             text = text,
             path = path,
+            proxyPath = item?.proxyPath.orEmpty().takeIf { it.isNotEmpty() && File(it).isFile }.orEmpty(),
             mediaWidth = (item?.width ?: 0).coerceAtLeast(0).toUInt(),
             mediaHeight = (item?.height ?: 0).coerceAtLeast(0).toUInt(),
             hasAudio = hasAudio,
@@ -416,6 +433,7 @@ class ProjectStore {
                     .put("name", it.name)
                     .put("kind", it.kind.name)
                     .put("path", it.path)
+                    .put("proxyPath", it.proxyPath)
                     .put("durationTicks", it.durationTicks)
                     .put("width", it.width)
                     .put("height", it.height)
@@ -564,6 +582,7 @@ class ProjectStore {
                     name = ji.optString("name", ""),
                     kind = ClipKind.valueOf(ji.optString("kind", "VIDEO")),
                     path = ji.optString("path", ""),
+                    proxyPath = ji.optString("proxyPath", ""),
                     durationTicks = ji.optLong("durationTicks", 0L),
                     width = ji.optInt("width", 0),
                     height = ji.optInt("height", 0),

@@ -118,7 +118,7 @@ object VideoExporter {
         val bitrateBps = plan.bitrateKbps.toInt() * 1000
         val sampleRate = snap.sampleRate.coerceIn(8000, 48_000)
 
-        val renderer = Renderer(snap, rev)
+        val renderer = Renderer(snap, rev, useProxy = false)
         val totalFrames = max(1L, ((dur.toDouble() / TPS) * fps).roundToLong()).toInt()
         val frameTickStep = TPS / fps
 

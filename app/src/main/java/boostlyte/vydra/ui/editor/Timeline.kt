@@ -660,7 +660,8 @@ private fun DrawScope.drawClip(
                 if (x > size.width || x > r.right) break
                 val secondsIn = (i * tileW / ed.pxPerSecond).toDouble() * c.speed
                 val mediaSecond = c.sourceIn.toDouble() / TPS + secondsIn
-                val bmp = ed.media.frame(c.path, mediaSecond, stripH.roundToInt().coerceAtLeast(16), c.kind == ClipKind.IMAGE)
+                val stripPath = if (c.kind == ClipKind.VIDEO) c.proxyPath.ifEmpty { c.path } else c.path
+                val bmp = ed.media.frame(stripPath, mediaSecond, stripH.roundToInt().coerceAtLeast(16), c.kind == ClipKind.IMAGE)
                 if (bmp != null) {
                     val src = centerCrop(bmp.width, bmp.height, tileW, stripH)
                     drawImage(

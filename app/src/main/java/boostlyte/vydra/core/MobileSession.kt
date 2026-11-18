@@ -60,6 +60,16 @@ class MobileSession {
         TimelineEdits.importMedia(store, paths)
     }
 
+    fun setProxyPath(itemId: ULong, proxyPath: String): Boolean = synchronized(lock) {
+        store.updateProxyPath(itemId.toLong(), proxyPath)
+    }
+
+    fun videoItemsForProxy(): List<Pair<ULong, String>> = synchronized(lock) {
+        store.snapshot.items.values
+            .filter { it.kind == ClipKind.VIDEO && it.path.isNotEmpty() && (it.proxyPath.isEmpty() || !File(it.proxyPath).isFile) }
+            .map { it.id.toULong() to it.path }
+    }
+
     fun openClip(path: String): SequenceInfo = synchronized(lock) {
         TimelineEdits.openClip(store, path)
         sequenceInfoLocked()

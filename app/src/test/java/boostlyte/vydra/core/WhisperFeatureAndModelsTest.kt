@@ -1,0 +1,158 @@
+package boostlyte.vydra.core
+
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.util.Base64
+import kotlin.math.PI
+import kotlin.math.sin
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WhisperFeatureAndModelsTest {
+
+    @Test
+    fun speechModelsTrackDiskStateAccurately() {
+        val prevRoot = SpeechRuntime.dataRootDir
+        val tempRoot = Files.createTempDirectory("vydra_models_test").toFile()
+        try {
+            SpeechRuntime.dataRootDir = tempRoot.absolutePath
+            val initial = speechModels()
+            assertEquals(listOf("whisper-tiny", "whisper-base"), initial.map { it.id })
+            for (m in initial) {
+                assertFalse("${m.id} should not be installed initially", m.installed)
+                assertTrue("${m.id} size should be > 0", m.size > 0uL)
+                assertEquals(m.size, m.missing)
+                assertEquals(3, m.files.size)
+            }
+
+            // Simulate exact downloaded tiny model files on disk
+            val tiny = initial.first { it.id == "whisper-tiny" }
+            val tinyDir = File(tiny.dir).apply { mkdirs() }
+            for (f in tiny.files) {
+                RandomAccessFile(File(tinyDir, f.name), "rw").use { raf ->
+                    raf.setLength(f.size.toLong())
+                }
+            }
+            val afterTiny = speechModels().associateBy { it.id }
+            assertTrue(afterTiny.getValue("whisper-tiny").installed)
+            assertEquals(0uL, afterTiny.getValue("whisper-tiny").missing)
+            assertFalse(afterTiny.getValue("whisper-base").installed)
+            assertTrue(afterTiny.getValue("whisper-base").missing > 0uL)
+
+            // Corrupt/partial single file drops installed back to false
+            File(tinyDir, tiny.files.first().name).writeBytes(ByteArray(128))
+            val partialTiny = speechModels().first { it.id == "whisper-tiny" }
+            assertFalse(partialTiny.installed)
+            assertEquals(tiny.files.first().size, partialTiny.missing)
+        } finally {
+            SpeechRuntime.dataRootDir = prevRoot
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun slaneyMelFiltersAndLogMelShapeAreValid() {
+        val filters = WhisperFeatureExtractor.buildSlaneyMelFilters(80)
+        assertEquals(80 * 201, filters.size)
+        for (m in 0 until 80) {
+            var rowSum = 0.0
+            for (k in 0 until 201) {
+                val w = filters[m * 201 + k]
+                assertTrue("Filter weight must be >= 0", w >= 0f)
+                rowSum += w
+            }
+            assertTrue("Mel band $m must have positive area", rowSum > 0.0)
+        }
+
+        // 1 second of 440 Hz tone at 48kHz stereo -> 16kHz mono -> [80, 3000] mel
+        val srcRate = 48_000
+        val stereo = FloatArray(srcRate * 2)
+        for (i in 0 until srcRate) {
+            val s = (0.3 * sin(2.0 * PI * 440.0 * i / srcRate)).toFloat()
+            stereo[i * 2] = s
+            stereo[i * 2 + 1] = s
+        }
+        val mono16k = WhisperFeatureExtractor.stereoToMono16k(stereo, srcRate, srcRate)
+        assertEquals(16_000, mono16k.size)
+
+        val mel = WhisperFeatureExtractor.computeLogMel(mono16k, 80)
+        assertEquals(80 * 3000, mel.size)
+        for (v in mel) {
+            assertFalse("Mel value should not be NaN", v.isNaN())
+            assertFalse("Mel value should not be Infinite", v.isInfinite())
+        }
+    }
+
+    @Test
+    fun vocabDecodesSplitUtf8AndTimestampSegments() {
+        val tokFile = Files.createTempFile("whisper_tokens", ".txt").toFile()
+        try {
+            val enc = Base64.getEncoder()
+            val helloBytes = " Hello".toByteArray(Charsets.UTF_8)
+            val worldBytes = " world!".toByteArray(Charsets.UTF_8)
+            // Split multi-byte UTF-8 emoji across two tokens
+            val emojiBytes = " 😀".toByteArray(Charsets.UTF_8)
+            val emojiPart1 = emojiBytes.copyOfRange(0, 3)
+            val emojiPart2 = emojiBytes.copyOfRange(3, emojiBytes.size)
+            val musicBytes = "[Music]".toByteArray(Charsets.UTF_8)
+
+            tokFile.writeText(
+                listOf(
+                    "${enc.encodeToString(helloBytes)} 10",
+                    "${enc.encodeToString(worldBytes)} 11",
+                    "${enc.encodeToString(emojiPart1)} 12",
+                    "${enc.encodeToString(emojiPart2)} 13",
+                    "${enc.encodeToString(musicBytes)} 14",
+                ).joinToString("\n"),
+            )
+
+            val vocab = WhisperVocab.load(tokFile)
+            assertEquals(" Hello world! 😀", vocab.decodeBytes(listOf(10, 11, 12, 13)))
+
+            val tokens = listOf(
+                50364,       // <|0.00|>
+                10, 11,      // " Hello world!"
+                50464,       // <|2.00|>
+                50489,       // <|2.50|>
+                14,          // "[Music]" -> filtered as non-speech annotation
+                50564,       // <|4.00|>
+                50257,       // <|endoftext|>
+            )
+            val segs = WhisperTimestampParser.parseSegments(
+                tokens = tokens,
+                timestampBegin = 50364,
+                eot = 50257,
+                vocab = vocab,
+                maxWindowSec = 10.0,
+            )
+            assertEquals(1, segs.size)
+            assertEquals(0.0, segs[0].startSec, 1e-6)
+            assertEquals(2.0, segs[0].endSec, 1e-6)
+            assertEquals("Hello world!", segs[0].text)
+        } finally {
+            tokFile.delete()
+        }
+    }
+
+    @Test
+    fun voicedWindowsSplitLongContinuousAudioUnderMaxWindow() {
+        // 40 seconds of continuous speech (400 x 100ms buckets) with a brief pause at 25s
+        val rms = MutableList(400) { idx -> if (idx in 250..253) 0.001f else 0.05f }
+        val windows = SpeechAndCaptions.buildVoicedWindows(
+            bucketRms = rms,
+            rate = 16_000,
+            bucketSamples = 1_600,
+            totalSamples = 400L * 1_600L,
+        )
+        assertEquals(2, windows.size)
+        for ((s, e) in windows) {
+            val sec = (e - s) / 16_000.0
+            assertTrue("Each Whisper chunk must fit within 30s (was ${sec}s)", sec <= 30.0)
+        }
+        // First split should pick the quiet pause around 25s
+        assertTrue(windows[0].second in (248L * 1600L)..(256L * 1600L))
+    }
+}

@@ -83,7 +83,7 @@ object RenderCaches {
 
     fun getVideoFrame(path: String, mediaTimeTicks: Long, maxLong: Int, draft: Boolean): Bitmap? {
         if (!File(path).isFile) return null
-        val stepUs = if (draft) 100_000L else 33_333L
+        val stepUs = if (draft) 66_666L else 33_333L
         val us = (mediaTimeTicks.toDouble() / TPS * 1_000_000.0).toLong().coerceAtLeast(0L)
         val quantizedUs = (us / stepUs) * stepUs
         val bucketSide = maxLong.coerceIn(64, 2160)

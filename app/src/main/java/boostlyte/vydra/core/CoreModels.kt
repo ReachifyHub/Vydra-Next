@@ -115,6 +115,7 @@ data class ClipInfo(
     val name: String,
     val text: String,
     val path: String,
+    val proxyPath: String = "",
     val mediaWidth: UInt,
     val mediaHeight: UInt,
     val hasAudio: Boolean,

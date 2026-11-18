@@ -1,1 +1,2 @@
 -keep class boostlyte.vydra.core.** { *; }
+-keep class ai.onnxruntime.** { *; }
