@@ -18,9 +18,12 @@ internal object WavParser {
         val sampleRate: Int,
         val byteRate: Int,
         val bitsPerSample: Int,
-        val dataOffset: Int,
-        val dataSize: Int,
+        val dataOffset: Long,
+        val dataSize: Long,
     ) {
+        val bytesPerSample: Int get() = max(1, bitsPerSample / 8)
+        val frameBytes: Int get() = bytesPerSample * max(1, channels)
+        val totalFrames: Long get() = dataSize / frameBytes.toLong().coerceAtLeast(1L)
         val durationSec: Double
             get() {
                 val br = max(1, byteRate)
@@ -33,10 +36,10 @@ internal object WavParser {
         val maxHeaderRead = min(file.length(), 1024L * 1024L).toInt()
         val head = ByteArray(maxHeaderRead)
         val n = file.inputStream().use { it.read(head) }
-        return parseHeaderBytes(head, n, file.length().toInt())
+        return parseHeaderBytes(head, n, file.length())
     }
 
-    fun parseHeaderBytes(bytes: ByteArray, availableLen: Int = bytes.size, totalFileLen: Int = availableLen): WavMetadata? {
+    fun parseHeaderBytes(bytes: ByteArray, availableLen: Int = bytes.size, totalFileLen: Long = availableLen.toLong()): WavMetadata? {
         if (availableLen < 36) return null
         if (!matchesTag(bytes, 0, "RIFF") || !matchesTag(bytes, 8, "WAVE")) return null
 
@@ -45,27 +48,27 @@ internal object WavParser {
         var sampleRate = 0
         var byteRate = 0
         var bitsPerSample = 0
-        var dataOffset = -1
-        var dataSize = 0
+        var dataOffset = -1L
+        var dataSize = 0L
 
         var pos = 12
         while (pos + 8 <= availableLen) {
             val id = String(bytes, pos, 4, Charsets.US_ASCII)
-            val chunkSize = readIntLE(bytes, pos + 4)
-            if (chunkSize < 0) break
-            val payloadStart = pos + 8
+            val chunkSizeU = readUIntLE(bytes, pos + 4)
+            val payloadStart = pos + 8L
 
             when (id) {
                 "fmt " -> {
                     if (payloadStart + 16 > availableLen) break
-                    audioFormat = readUShortLE(bytes, payloadStart)
-                    channels = readUShortLE(bytes, payloadStart + 2)
-                    sampleRate = readIntLE(bytes, payloadStart + 4)
-                    byteRate = readIntLE(bytes, payloadStart + 8)
-                    bitsPerSample = readUShortLE(bytes, payloadStart + 14)
+                    val ps = payloadStart.toInt()
+                    audioFormat = readUShortLE(bytes, ps)
+                    channels = readUShortLE(bytes, ps + 2)
+                    sampleRate = readIntLE(bytes, ps + 4)
+                    byteRate = readIntLE(bytes, ps + 8)
+                    bitsPerSample = readUShortLE(bytes, ps + 14)
                     // Handle WAVE_FORMAT_EXTENSIBLE (0xFFFE) subformat GUID
-                    if (audioFormat == 0xFFFE && chunkSize >= 40 && payloadStart + 26 <= availableLen) {
-                        val subFmt = readUShortLE(bytes, payloadStart + 24)
+                    if (audioFormat == 0xFFFE && chunkSizeU >= 40L && payloadStart + 26 <= availableLen) {
+                        val subFmt = readUShortLE(bytes, ps + 24)
                         if (subFmt == 1 || subFmt == 3) {
                             audioFormat = subFmt
                         }
@@ -73,20 +76,20 @@ internal object WavParser {
                 }
                 "data" -> {
                     dataOffset = payloadStart
-                    val maxPossible = max(0, totalFileLen - dataOffset)
-                    dataSize = if (chunkSize > 0) min(chunkSize, maxPossible) else maxPossible
+                    val maxPossible = max(0L, totalFileLen - dataOffset)
+                    dataSize = if (chunkSizeU > 0L) min(chunkSizeU, maxPossible) else maxPossible
                     break
                 }
             }
 
             // RIFF chunks are word-aligned (even byte boundary)
-            val padded = chunkSize + (chunkSize and 1)
-            val next = payloadStart.toLong() + padded.toLong()
-            if (next <= pos || next > Int.MAX_VALUE) break
+            val padded = chunkSizeU + (chunkSizeU and 1L)
+            val next = payloadStart + padded
+            if (next <= pos || next > availableLen.toLong()) break
             pos = next.toInt()
         }
 
-        if (audioFormat < 0 || channels <= 0 || sampleRate <= 0 || dataOffset < 0) return null
+        if (audioFormat < 0 || channels <= 0 || sampleRate <= 0 || dataOffset < 0L) return null
         val effectiveByteRate = if (byteRate > 0) byteRate else sampleRate * channels * max(1, bitsPerSample / 8)
         return WavMetadata(
             audioFormat = audioFormat,
@@ -99,25 +102,69 @@ internal object WavParser {
         )
     }
 
-    fun decodeToStereoFloat(bytes: ByteArray): Pair<Int, FloatArray>? {
-        val meta = parseHeaderBytes(bytes, bytes.size, bytes.size) ?: return null
-        if (meta.audioFormat != 1 && meta.audioFormat != 3) return null // compressed ADPCM/ALAW -> let MediaCodec decode
+    fun isUncompressedPcm(meta: WavMetadata): Boolean =
+        (meta.audioFormat == 1 || meta.audioFormat == 3) &&
+            meta.bitsPerSample in intArrayOf(8, 16, 24, 32) &&
+            meta.channels > 0 &&
+            meta.sampleRate > 0
 
-        val bytesPerSample = when (meta.bitsPerSample) {
-            8 -> 1
-            16 -> 2
-            24 -> 3
-            32 -> 4
-            else -> return null
+    /**
+     * Streams a bounded slice `[startSrcFrame, startSrcFrame + srcFrameCount)` directly from disk
+     * into an interleaved stereo float array (`frames * 2`), without loading the full WAV file.
+     */
+    fun readStereoFloatWindow(
+        file: File,
+        meta: WavMetadata,
+        startSrcFrame: Long,
+        srcFrameCount: Int,
+    ): FloatArray? {
+        if (!isUncompressedPcm(meta) || srcFrameCount <= 0) return null
+        val totalFrames = meta.totalFrames
+        if (startSrcFrame < 0L || startSrcFrame >= totalFrames) return FloatArray(0)
+        val count = min(srcFrameCount.toLong(), totalFrames - startSrcFrame).toInt()
+        if (count <= 0) return FloatArray(0)
+
+        val frameBytes = meta.frameBytes
+        val byteCount = count * frameBytes
+        val raw = ByteArray(byteCount)
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            raf.seek(meta.dataOffset + startSrcFrame * frameBytes.toLong())
+            var readTotal = 0
+            while (readTotal < byteCount) {
+                val n = raf.read(raw, readTotal, byteCount - readTotal)
+                if (n <= 0) break
+                readTotal += n
+            }
+            val actualFrames = readTotal / frameBytes
+            if (actualFrames <= 0) return FloatArray(0)
+            return decodeRawPcmToStereoFloat(raw, 0, actualFrames, meta)
         }
-        val frameBytes = bytesPerSample * meta.channels
-        val usableBytes = min(meta.dataSize, max(0, bytes.size - meta.dataOffset))
+    }
+
+    fun decodeToStereoFloat(bytes: ByteArray): Pair<Int, FloatArray>? {
+        val meta = parseHeaderBytes(bytes, bytes.size, bytes.size.toLong()) ?: return null
+        if (!isUncompressedPcm(meta)) return null // compressed ADPCM/ALAW -> let MediaCodec decode
+
+        val frameBytes = meta.frameBytes
+        val usableBytes = min(meta.dataSize, max(0L, bytes.size.toLong() - meta.dataOffset)).toInt()
         val frames = usableBytes / frameBytes
         if (frames <= 0) return null
 
+        val stereo = decodeRawPcmToStereoFloat(bytes, meta.dataOffset.toInt(), frames, meta)
+        return meta.sampleRate to stereo
+    }
+
+    private fun decodeRawPcmToStereoFloat(
+        bytes: ByteArray,
+        startOffset: Int,
+        frames: Int,
+        meta: WavMetadata,
+    ): FloatArray {
+        val bytesPerSample = meta.bytesPerSample
+        val frameBytes = meta.frameBytes
         val stereo = FloatArray(frames * 2)
         val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        var off = meta.dataOffset
+        var off = startOffset
 
         fun readSample(byteIdx: Int): Float = when {
             meta.audioFormat == 3 && meta.bitsPerSample == 32 -> bb.getFloat(byteIdx)
@@ -141,8 +188,11 @@ internal object WavParser {
             stereo[i * 2 + 1] = r
             off += frameBytes
         }
-        return meta.sampleRate to stereo
+        return stereo
     }
+
+    private fun readUIntLE(b: ByteArray, off: Int): Long =
+        readIntLE(b, off).toLong() and 0xFFFFFFFFL
 
     private fun matchesTag(b: ByteArray, off: Int, tag: String): Boolean {
         if (off + 4 > b.size) return false

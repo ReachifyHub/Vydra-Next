@@ -105,8 +105,9 @@ private fun Row48(label: String, onClick: () -> Unit) {
 
 /** What a downloaded package is for, in the user's words. */
 private fun packageLabel(id: String) = when (id) {
-    "whisper-tiny" -> "Captions: faster speech model"
-    "whisper-base" -> "Captions: more accurate speech model"
+    "whisper-base" -> "Captions: faster speech model"
+    "whisper-small" -> "Captions: more accurate speech model"
+    "whisper-tiny" -> "Captions: legacy faster model"
     else -> "Natural voices"
 }
 

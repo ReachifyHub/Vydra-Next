@@ -83,18 +83,25 @@ private val LANGUAGES = listOf(
 )
 
 /** The speech models by what they are good at. */
-private fun modelLabel(id: String) = if (id == "whisper-tiny") "Faster" else "More accurate"
+private fun modelLabel(id: String) = when (id) {
+    "whisper-base" -> "Faster"
+    "whisper-small" -> "More accurate"
+    else -> "Legacy"
+}
 
 private fun prefs(ctx: Context) = ctx.getSharedPreferences("speech", Context.MODE_PRIVATE)
 
 private fun defaultSpeechModel(ctx: Context): String {
     val p = prefs(ctx)
-    p.getString("model", null)?.let { return it }
+    when (val saved = p.getString("model", null)) {
+        "whisper-base", "whisper-small" -> return saved
+        "whisper-tiny" -> return "whisper-base"
+    }
     val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
     val memInfo = android.app.ActivityManager.MemoryInfo()
     am?.getMemoryInfo(memInfo)
     val lowRam = am?.isLowRamDevice == true || (memInfo.totalMem in 1L until 4_000_000_000L)
-    return if (lowRam) "whisper-tiny" else "whisper-base"
+    return if (lowRam) "whisper-base" else "whisper-small"
 }
 
 /** Captions: made on the phone from what is said, then their size, place and box. */

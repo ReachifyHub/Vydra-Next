@@ -73,19 +73,6 @@ class Player {
                 if (!running) break
 
                 val outBytes = if (usePcm16) floatBytesToPcm16Bytes(rawFloatBytes) else rawFloatBytes
-                if (!startedPlay) {
-                    val playOk = runCatching { t.play(); true }.getOrDefault(false)
-                    val startNow = SystemClock.elapsedRealtime()
-                    clockAnchorMs = startNow
-                    lastHeadAdvanceMs = startNow
-                    firstBlockWritten = true
-                    if (!playOk) {
-                        audioFailed = true
-                        break
-                    }
-                    startedPlay = true
-                }
-
                 val buf = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
                 var off = 0
                 while (running && off < outBytes.size) {
@@ -99,6 +86,18 @@ class Player {
                     }
                     if (w == 0) break
                     off += w
+                }
+                if (!startedPlay && running) {
+                    val playOk = runCatching { t.play(); true }.getOrDefault(false)
+                    val startNow = SystemClock.elapsedRealtime()
+                    clockAnchorMs = startNow
+                    lastHeadAdvanceMs = startNow
+                    firstBlockWritten = true
+                    if (!playOk) {
+                        audioFailed = true
+                        break
+                    }
+                    startedPlay = true
                 }
                 cursor += n
             }
@@ -163,6 +162,11 @@ class Player {
             return clockAnchorTick + elapsedMs * (TPS / 1000L)
         }
         if (!firstBlockWritten) {
+            if (now - clockAnchorMs > 800L) {
+                clockAnchorTick = startTick
+                clockAnchorMs = now
+                audioFailed = true
+            }
             return startTick
         }
         val head = runCatching { t.playbackHeadPosition.toLong() and 0xffffffffL }.getOrDefault(0L)

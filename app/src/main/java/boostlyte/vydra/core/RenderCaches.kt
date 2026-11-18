@@ -112,13 +112,19 @@ object RenderCaches {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
     private val retrievers = RetrieverPool(maxSize = 5)
-    private val decodedAudio = ConcurrentHashMap<String, DecodedAudio>()
+    private const val MAX_AUDIO_STREAMS = 12
+    private val audioStreams = LinkedHashMap<String, StreamingAudioSource>(16, 0.75f, true)
 
     fun trimAll() {
         stills.evictAll()
         videoFrames.evictAll()
         retrievers.releaseAll()
-        if (decodedAudio.size > 16) decodedAudio.clear()
+        val toClose = synchronized(audioStreams) {
+            val list = audioStreams.values.toList()
+            audioStreams.clear()
+            list
+        }
+        toClose.forEach { runCatching { it.close() } }
     }
 
     fun getStillBitmap(path: String, maxLong: Int): Bitmap? {
@@ -188,22 +194,47 @@ object RenderCaches {
         return bmp
     }
 
-    fun getAudio(path: String, targetRate: Int): DecodedAudio? {
+    internal fun getAudioSource(path: String, targetRate: Int): StreamingAudioSource? {
+        if (path.isEmpty() || !File(path).isFile) return null
         val key = "$path@$targetRate"
-        decodedAudio[key]?.let { return it }
-        val decoded = decodeAudioFile(path, targetRate) ?: return null
-        decodedAudio[key] = decoded
-        return decoded
+        var evicted: StreamingAudioSource? = null
+        val source = synchronized(audioStreams) {
+            audioStreams[key]?.let { return@synchronized it }
+            val created = StreamingAudioSource(path, targetRate)
+            audioStreams[key] = created
+            if (audioStreams.size > MAX_AUDIO_STREAMS) {
+                val firstKey = audioStreams.keys.first()
+                evicted = audioStreams.remove(firstKey)
+            }
+            created
+        }
+        evicted?.let { runCatching { it.close() } }
+        return source
+    }
+
+    fun getAudio(path: String, targetRate: Int): DecodedAudio? {
+        val src = getAudioSource(path, targetRate) ?: return null
+        return src.decodeBoundedForLegacy(maxSeconds = 120)
     }
 
     fun prewarmAudio(paths: List<String>, targetRate: Int) {
         for (p in paths) {
-            if (p.isNotEmpty()) getAudio(p, targetRate)
+            if (p.isNotEmpty()) {
+                // Only decode the opening 4-second chunk so import finishes immediately regardless of track length.
+                getAudioSource(p, targetRate)?.warmInitialChunk()
+            }
         }
     }
 
+    fun computePeaks(path: String, sampleRate: Int, fromTick: Long, toTick: Long, buckets: Int): List<Float> =
+        computeAudioPeaksStreaming(path, sampleRate, fromTick, toTick, buckets)
+
     fun invalidatePath(path: String) {
-        decodedAudio.keys.filter { it.startsWith("$path@") }.forEach { decodedAudio.remove(it) }
+        val removed = synchronized(audioStreams) {
+            val keys = audioStreams.keys.filter { it.startsWith("$path@") }
+            keys.mapNotNull { audioStreams.remove(it) }
+        }
+        removed.forEach { runCatching { it.close() } }
     }
 }
 
@@ -314,13 +345,445 @@ object MediaProber {
     }
 }
 
-private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
-    val file = File(path)
-    if (!file.isFile) return null
-    if (file.extension.equals("wav", ignoreCase = true)) {
-        decodeWavFile(file, targetRate)?.let { return it }
+/**
+ * Streams audio on demand in bounded 4-second stereo float chunks (~1.5 MB/chunk, max 8 cached chunks
+ * per source) instead of loading entire long audio files into RAM. Supports WAV via O(1) RandomAccessFile
+ * seeks and all Android-supported compressed audio/video containers via persistent MediaExtractor + MediaCodec.
+ */
+internal class StreamingAudioSource(
+    private val path: String,
+    val targetRate: Int,
+) : AutoCloseable {
+    val chunkFrames: Int = targetRate.coerceIn(8000, 192_000) * CHUNK_SECONDS
+
+    private val lock = Any()
+    private val chunkCache = object : LinkedHashMap<Long, FloatArray>(MAX_CACHED_CHUNKS + 4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, FloatArray>?): Boolean =
+            size > MAX_CACHED_CHUNKS
     }
+
+    private val file = File(path)
+    private val wavMeta: WavParser.WavMetadata? = if (file.extension.equals("wav", ignoreCase = true)) {
+        WavParser.parseMetadata(file)?.takeIf { WavParser.isUncompressedPcm(it) }
+    } else {
+        null
+    }
+
+    private val wavTotalTargetFrames: Long = wavMeta?.let { m ->
+        ((m.totalFrames.toDouble() / m.sampleRate.toDouble()) * targetRate).toLong().coerceAtLeast(0L)
+    } ?: -1L
+
+    // Persistent MediaExtractor / MediaCodec state for compressed & raw containers
+    private var extractor: MediaExtractor? = null
+    private var codec: MediaCodec? = null
+    private var isRawPcm = false
+    private var rawBuf: ByteBuffer? = null
+    private var srcRate = targetRate
+    private var srcChannels = 2
+    private var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+    private var inputDone = false
+    private var outputDone = false
+    private var eofTargetFrame: Long = Long.MAX_VALUE
+    private var nextSeqChunkIdx: Long = -1L
+
+    // Rolling resampler state: holds decoded source frames starting at `srcRingBaseFrame`
+    private var srcRing = FloatArray(0)
+    private var srcRingFrames = 0
+    private var srcRingBaseFrame = 0L
+    private var hasSeededPts = false
+    private val codecInfo = MediaCodec.BufferInfo()
+
+    fun warmInitialChunk() {
+        runCatching { getChunk(0L) }
+    }
+
+    fun getChunk(chunkIdx: Long): FloatArray? {
+        if (chunkIdx < 0L || !file.isFile) return null
+        synchronized(lock) {
+            chunkCache[chunkIdx]?.let { return it }
+            if (wavMeta != null) {
+                val built = readWavChunk(wavMeta, chunkIdx)
+                if (built != null) chunkCache[chunkIdx] = built
+                return built
+            }
+            if (chunkIdx * chunkFrames >= eofTargetFrame) return null
+            val built = readMediaChunk(chunkIdx)
+            if (built != null) chunkCache[chunkIdx] = built
+            return built
+        }
+    }
+
+    fun decodeBoundedForLegacy(maxSeconds: Int): DecodedAudio? {
+        val maxChunks = ((maxSeconds + CHUNK_SECONDS - 1) / CHUNK_SECONDS).coerceAtLeast(1)
+        val chunks = ArrayList<FloatArray>()
+        var totalFrames = 0
+        for (idx in 0L until maxChunks.toLong()) {
+            val c = getChunk(idx) ?: break
+            if (c.isEmpty()) break
+            chunks += c
+            totalFrames += c.size / 2
+            if (c.size / 2 < chunkFrames) break
+        }
+        if (totalFrames == 0) return null
+        val out = FloatArray(totalFrames * 2)
+        var pos = 0
+        for (c in chunks) {
+            System.arraycopy(c, 0, out, pos, c.size)
+            pos += c.size
+        }
+        return DecodedAudio(targetRate, 2, out)
+    }
+
+    private fun readWavChunk(meta: WavParser.WavMetadata, chunkIdx: Long): FloatArray? {
+        val targetStart = chunkIdx * chunkFrames
+        if (targetStart >= wavTotalTargetFrames) return null
+        val outFrames = minOf(chunkFrames.toLong(), wavTotalTargetFrames - targetStart).toInt()
+        if (outFrames <= 0) return null
+
+        val ratio = meta.sampleRate.toDouble() / targetRate.toDouble()
+        val srcStart = kotlin.math.floor(targetStart * ratio).toLong().coerceAtLeast(0L)
+        val srcEnd = kotlin.math.ceil((targetStart + outFrames) * ratio).toLong() + 2L
+        val srcCount = (srcEnd - srcStart).toInt().coerceAtLeast(1)
+        val rawStereo = WavParser.readStereoFloatWindow(file, meta, srcStart, srcCount) ?: return null
+        val rawFrames = rawStereo.size / 2
+        if (rawFrames <= 0) return null
+
+        val out = FloatArray(outFrames * 2)
+        for (i in 0 until outFrames) {
+            val pos = (targetStart + i) * ratio - srcStart.toDouble()
+            val i0 = pos.toInt().coerceIn(0, rawFrames - 1)
+            val i1 = (i0 + 1).coerceIn(0, rawFrames - 1)
+            val f = (pos - i0).coerceIn(0.0, 1.0).toFloat()
+            out[i * 2] = rawStereo[i0 * 2] * (1f - f) + rawStereo[i1 * 2] * f
+            out[i * 2 + 1] = rawStereo[i0 * 2 + 1] * (1f - f) + rawStereo[i1 * 2 + 1] * f
+        }
+        return out
+    }
+
+    private fun ensureDecoderOpen(): Boolean {
+        if (extractor != null && (isRawPcm || codec != null)) return true
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(path)
+            var trackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until ex.trackCount) {
+                val fmt = ex.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    trackIndex = i
+                    format = fmt
+                    break
+                }
+            }
+            if (trackIndex < 0 || format == null) {
+                runCatching { ex.release() }
+                return false
+            }
+            ex.selectTrack(trackIndex)
+            val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+            srcRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else targetRate
+            srcChannels = (if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2).coerceIn(1, 8)
+            pcmEncoding = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
+
+            if (mime.equals(MediaFormat.MIMETYPE_AUDIO_RAW, ignoreCase = true)) {
+                val cap = (if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 65_536).coerceIn(4096, 512 * 1024)
+                rawBuf = ByteBuffer.allocate(cap)
+                isRawPcm = true
+                extractor = ex
+                codec = null
+            } else {
+                val c = createAudioDecoder(mime, format)
+                if (c == null) {
+                    runCatching { ex.release() }
+                    return false
+                }
+                isRawPcm = false
+                extractor = ex
+                codec = c
+            }
+            inputDone = false
+            outputDone = false
+            hasSeededPts = false
+            srcRing = FloatArray(0)
+            srcRingFrames = 0
+            srcRingBaseFrame = 0L
+            nextSeqChunkIdx = 0L
+            return true
+        } catch (_: Throwable) {
+            runCatching { ex.release() }
+            return false
+        }
+    }
+
+    private fun seekToChunk(chunkIdx: Long) {
+        val ex = extractor ?: return
+        val targetUs = ((chunkIdx * chunkFrames).toDouble() / targetRate.toDouble() * 1_000_000.0).toLong()
+        val seekUs = maxOf(0L, targetUs - 120_000L)
+        ex.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        codec?.let { runCatching { it.flush() } }
+        inputDone = false
+        outputDone = false
+        hasSeededPts = false
+        srcRingFrames = 0
+        val ptsUs = ex.sampleTime
+        srcRingBaseFrame = if (ptsUs >= 0L) {
+            ((ptsUs.toDouble() / 1_000_000.0) * srcRate.coerceAtLeast(8000)).toLong()
+        } else {
+            ((seekUs.toDouble() / 1_000_000.0) * srcRate.coerceAtLeast(8000)).toLong()
+        }
+        nextSeqChunkIdx = chunkIdx
+    }
+
+    private fun readMediaChunk(wantedChunkIdx: Long): FloatArray? {
+        if (!ensureDecoderOpen()) return null
+
+        // Jump cleanly when seeking backwards or more than 2 chunks ahead of sequential cursor
+        if (nextSeqChunkIdx < 0L || wantedChunkIdx < nextSeqChunkIdx || wantedChunkIdx > nextSeqChunkIdx + 2L) {
+            seekToChunk(wantedChunkIdx)
+        }
+
+        // If 1 or 2 chunks ahead, step sequentially and cache intermediates
+        while (nextSeqChunkIdx < wantedChunkIdx) {
+            val intermediate = decodeSingleChunk(nextSeqChunkIdx) ?: return null
+            chunkCache[nextSeqChunkIdx] = intermediate
+            nextSeqChunkIdx++
+        }
+        val res = decodeSingleChunk(wantedChunkIdx)
+        if (res != null) nextSeqChunkIdx = wantedChunkIdx + 1L
+        return res
+    }
+
+    private fun decodeSingleChunk(chunkIdx: Long): FloatArray? {
+        val chunkStartFrame = chunkIdx * chunkFrames
+        val chunkEndFrame = chunkStartFrame + chunkFrames
+        val out = FloatArray(chunkFrames * 2)
+        var outFrames = 0
+        var idleCount = 0
+
+        for (i in 0 until chunkFrames) {
+            val targetFrame = chunkStartFrame + i
+            val ratio = srcRate.coerceAtLeast(8000).toDouble() / targetRate.toDouble()
+            val desiredSrcPos = targetFrame.toDouble() * ratio
+            val neededSrcIdx = (desiredSrcPos.toLong()) + 1L
+
+            while (!outputDone && srcRingBaseFrame + srcRingFrames <= neededSrcIdx) {
+                val gotMore = pumpDecoderOnce()
+                if (!gotMore) {
+                    idleCount++
+                    if (idleCount > 200) {
+                        outputDone = true
+                        break
+                    }
+                } else {
+                    idleCount = 0
+                }
+            }
+
+            val availEnd = srcRingBaseFrame + srcRingFrames
+            if (desiredSrcPos.toLong() >= availEnd) {
+                // End of stream reached mid-chunk
+                if (outputDone) {
+                    eofTargetFrame = minOf(eofTargetFrame, targetFrame)
+                    break
+                }
+            }
+
+            if (srcRingFrames <= 0) break
+            val localPos = desiredSrcPos - srcRingBaseFrame.toDouble()
+            if (localPos < 0.0) {
+                // Seek landed slightly past chunk start: emit silence until stream reaches synced frame
+                out[i * 2] = 0f
+                out[i * 2 + 1] = 0f
+                outFrames = i + 1
+                continue
+            }
+            val i0 = localPos.toInt().coerceIn(0, srcRingFrames - 1)
+            val i1 = (i0 + 1).coerceIn(0, srcRingFrames - 1)
+            val frac = (localPos - i0).coerceIn(0.0, 1.0).toFloat()
+            out[i * 2] = srcRing[i0 * 2] * (1f - frac) + srcRing[i1 * 2] * frac
+            out[i * 2 + 1] = srcRing[i0 * 2 + 1] * (1f - frac) + srcRing[i1 * 2 + 1] * frac
+            outFrames = i + 1
+
+            // Discard consumed source frames periodically to keep srcRing small (< 1 MB)
+            if (i0 > 8192) {
+                val keepFrom = i0 - 2
+                val rem = srcRingFrames - keepFrom
+                if (rem > 0) {
+                    System.arraycopy(srcRing, keepFrom * 2, srcRing, 0, rem * 2)
+                }
+                srcRingBaseFrame += keepFrom
+                srcRingFrames = maxOf(0, rem)
+            }
+        }
+
+        if (outFrames <= 0) return null
+        return if (outFrames == chunkFrames) out else out.copyOf(outFrames * 2)
+    }
+
+    private fun pumpDecoderOnce(): Boolean {
+        val ex = extractor ?: return false
+        if (isRawPcm) {
+            val buf = rawBuf ?: return false
+            buf.clear()
+            val read = ex.readSampleData(buf, 0)
+            if (read < 0) {
+                outputDone = true
+                return false
+            }
+            if (!hasSeededPts && ex.sampleTime >= 0L) {
+                srcRingBaseFrame = ((ex.sampleTime.toDouble() / 1_000_000.0) * srcRate.coerceAtLeast(8000)).toLong()
+                hasSeededPts = true
+            }
+            ex.advance()
+            if (read > 0) {
+                buf.position(0)
+                buf.limit(read)
+                appendToRing(convertToStereoFloat(buf, read, srcChannels, pcmEncoding))
+                return true
+            }
+            return true
+        }
+
+        val c = codec ?: return false
+        var progressed = false
+        if (!inputDone) {
+            val inIdx = c.dequeueInputBuffer(5_000)
+            if (inIdx >= 0) {
+                val buf = c.getInputBuffer(inIdx)!!
+                val sampleSize = ex.readSampleData(buf, 0)
+                if (sampleSize < 0) {
+                    c.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    inputDone = true
+                } else {
+                    c.queueInputBuffer(inIdx, 0, sampleSize, ex.sampleTime, 0)
+                    ex.advance()
+                }
+                progressed = true
+            }
+        }
+
+        val outIdx = c.dequeueOutputBuffer(codecInfo, 5_000)
+        when {
+            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                val outFmt = c.outputFormat
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                    pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                }
+                if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                    srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                }
+                if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                }
+                progressed = true
+            }
+            outIdx >= 0 -> {
+                val outBuf = c.getOutputBuffer(outIdx)
+                if (!hasSeededPts && codecInfo.size > 0 && codecInfo.presentationTimeUs >= 0L) {
+                    srcRingBaseFrame = ((codecInfo.presentationTimeUs.toDouble() / 1_000_000.0) * srcRate.coerceAtLeast(8000)).toLong()
+                    hasSeededPts = true
+                }
+                if (outBuf != null && codecInfo.size > 0) {
+                    outBuf.position(codecInfo.offset)
+                    outBuf.limit(codecInfo.offset + codecInfo.size)
+                    appendToRing(convertToStereoFloat(outBuf, codecInfo.size, srcChannels, pcmEncoding))
+                }
+                c.releaseOutputBuffer(outIdx, false)
+                if ((codecInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    outputDone = true
+                }
+                progressed = true
+            }
+        }
+        return progressed
+    }
+
+    private fun appendToRing(chunk: FloatArray) {
+        if (chunk.isEmpty()) return
+        val newFrames = chunk.size / 2
+        val neededFloats = (srcRingFrames + newFrames) * 2
+        if (srcRing.size < neededFloats) {
+            srcRing = srcRing.copyOf(maxOf(neededFloats, maxOf(srcRing.size * 2, 32_768)))
+        }
+        System.arraycopy(chunk, 0, srcRing, srcRingFrames * 2, newFrames * 2)
+        srcRingFrames += newFrames
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            codec = null
+            runCatching { extractor?.release() }
+            extractor = null
+            chunkCache.clear()
+            srcRing = FloatArray(0)
+            srcRingFrames = 0
+        }
+    }
+
+    companion object {
+        private const val CHUNK_SECONDS = 4
+        private const val MAX_CACHED_CHUNKS = 8
+    }
+}
+
+/**
+ * Computes waveform peaks `[fromTick, toTick]` in bounded O(1) memory (< 256 KB) without caching
+ * decoded PCM in RAM or contending with the live audio playback stream.
+ */
+private fun computeAudioPeaksStreaming(
+    path: String,
+    sampleRate: Int,
+    fromTick: Long,
+    toTick: Long,
+    buckets: Int,
+): List<Float> {
+    if (buckets <= 0 || toTick <= fromTick) return List(buckets) { 0f }
+    val file = File(path)
+    if (!file.isFile) return List(buckets) { 0f }
+
+    val fromSec = (fromTick.toDouble() / TPS).coerceAtLeast(0.0)
+    val toSec = (toTick.toDouble() / TPS).coerceAtLeast(fromSec + 1e-4)
+    val spanSec = toSec - fromSec
+    val peaks = FloatArray(buckets)
+
+    if (file.extension.equals("wav", ignoreCase = true)) {
+        WavParser.parseMetadata(file)?.takeIf { WavParser.isUncompressedPcm(it) }?.let { meta ->
+            val totalFrames = meta.totalFrames
+            val f0 = (fromSec * meta.sampleRate).toLong().coerceIn(0L, totalFrames)
+            val f1 = (toSec * meta.sampleRate).toLong().coerceIn(f0, totalFrames)
+            val blockFrames = 8192
+            var cursor = f0
+            while (cursor < f1) {
+                val n = minOf(blockFrames.toLong(), f1 - cursor).toInt()
+                val pcm = WavParser.readStereoFloatWindow(file, meta, cursor, n) ?: break
+                val framesRead = pcm.size / 2
+                if (framesRead == 0) break
+                val step = maxOf(1, framesRead / 256)
+                var i = 0
+                while (i < framesRead) {
+                    val sec = (cursor + i).toDouble() / meta.sampleRate.toDouble()
+                    val b = (((sec - fromSec) / spanSec) * buckets).toInt().coerceIn(0, buckets - 1)
+                    val l = kotlin.math.abs(pcm[i * 2])
+                    val r = kotlin.math.abs(pcm[i * 2 + 1])
+                    val p = maxOf(l, r)
+                    if (p > peaks[b]) peaks[b] = p
+                    i += step
+                }
+                cursor += framesRead
+            }
+            return peaks.map { it.coerceIn(0f, 1f) }
+        }
+    }
+
     val extractor = MediaExtractor()
+    var codec: MediaCodec? = null
     try {
         extractor.setDataSource(path)
         var trackIndex = -1
@@ -334,131 +797,122 @@ private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
                 break
             }
         }
-        if (trackIndex < 0 || format == null) return null
+        if (trackIndex < 0 || format == null) return List(buckets) { 0f }
         extractor.selectTrack(trackIndex)
-        val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
-        var srcRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else targetRate
+        val mime = format.getString(MediaFormat.KEY_MIME) ?: return List(buckets) { 0f }
+        var srcRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else sampleRate
         var srcChannels = (if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2).coerceIn(1, 8)
         var pcmEncoding = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
             format.getInteger(MediaFormat.KEY_PCM_ENCODING)
         } else {
             AudioFormat.ENCODING_PCM_16BIT
         }
+        if (fromSec > 0.2) {
+            extractor.seekTo((fromSec * 1_000_000.0).toLong(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        }
 
-        // Raw PCM container (e.g. uncompressed WAV/AIFF exposed as audio/raw): copy samples directly without MediaCodec
+        fun accumulateBlock(stereo: FloatArray, startSec: Double) {
+            val frames = stereo.size / 2
+            val step = maxOf(1, frames / 128)
+            var i = 0
+            while (i < frames) {
+                val sec = startSec + i.toDouble() / srcRate.coerceAtLeast(8000).toDouble()
+                if (sec in fromSec..toSec) {
+                    val b = (((sec - fromSec) / spanSec) * buckets).toInt().coerceIn(0, buckets - 1)
+                    val p = maxOf(kotlin.math.abs(stereo[i * 2]), kotlin.math.abs(stereo[i * 2 + 1]))
+                    if (p > peaks[b]) peaks[b] = p
+                }
+                i += step
+            }
+        }
+
         if (mime.equals(MediaFormat.MIMETYPE_AUDIO_RAW, ignoreCase = true)) {
             val cap = (if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 65_536).coerceIn(4096, 512 * 1024)
             val buf = ByteBuffer.allocate(cap)
-            val outChunks = ArrayList<FloatArray>()
-            var totalFloats = 0
-            while (totalFloats <= targetRate * 2 * 600) {
+            var curFrame = (fromSec * srcRate).toLong()
+            while (true) {
                 buf.clear()
                 val read = extractor.readSampleData(buf, 0)
                 if (read < 0) break
+                val ptsUs = extractor.sampleTime
+                val sec = if (ptsUs >= 0L) ptsUs / 1_000_000.0 else curFrame.toDouble() / srcRate
+                if (sec > toSec + 0.5) break
                 if (read > 0) {
                     buf.position(0)
                     buf.limit(read)
                     val chunk = convertToStereoFloat(buf, read, srcChannels, pcmEncoding)
-                    outChunks.add(chunk)
-                    totalFloats += chunk.size
+                    accumulateBlock(chunk, sec)
+                    curFrame += chunk.size / 2
                 }
                 if (!extractor.advance()) break
             }
-            if (totalFloats == 0) return null
-            val combined = FloatArray(totalFloats)
-            var pos = 0
-            for (c in outChunks) {
-                System.arraycopy(c, 0, combined, pos, c.size)
-                pos += c.size
-            }
-            val resampled = if (srcRate == targetRate || srcRate <= 0) combined else resampleStereo(combined, srcRate, targetRate)
-            return DecodedAudio(targetRate, 2, resampled)
+            return peaks.map { it.coerceIn(0f, 1f) }
         }
 
-        val codec = createAudioDecoder(mime, format) ?: return null
-
-        val outChunks = ArrayList<FloatArray>()
-        var totalFloats = 0
+        codec = createAudioDecoder(mime, format) ?: return List(buckets) { 0f }
+        val info = MediaCodec.BufferInfo()
         var inputDone = false
         var outputDone = false
-        var idleAfterEos = 0
-        var totalIdle = 0
-        val info = MediaCodec.BufferInfo()
-
-        try {
-            while (!outputDone) {
-                if (!inputDone) {
-                    val inIdx = codec.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) {
-                        val buf = codec.getInputBuffer(inIdx)!!
-                        val sampleSize = extractor.readSampleData(buf, 0)
-                        if (sampleSize < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                            extractor.advance()
-                        }
-                    }
-                }
-                val outIdx = codec.dequeueOutputBuffer(info, 10_000)
-                when {
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val outFmt = codec.outputFormat
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                            pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                        }
-                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        }
-                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
-                        }
-                        idleAfterEos = 0
-                        totalIdle = 0
-                    }
-                    outIdx >= 0 -> {
-                        idleAfterEos = 0
-                        totalIdle = 0
-                        val outBuf = codec.getOutputBuffer(outIdx)
-                        if (outBuf != null && info.size > 0) {
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            val chunk = convertToStereoFloat(outBuf, info.size, srcChannels, pcmEncoding)
-                            outChunks.add(chunk)
-                            totalFloats += chunk.size
-                        }
-                        codec.releaseOutputBuffer(outIdx, false)
-                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
-                        if (totalFloats > targetRate * 2 * 600) outputDone = true // safety cap ~10 min
-                    }
-                    else -> {
-                        totalIdle++
-                        if (inputDone) {
-                            idleAfterEos++
-                            if (idleAfterEos > 150) outputDone = true
-                        } else if (totalIdle > 500) {
-                            outputDone = true
-                        }
+        var idleCount = 0
+        var curFrame = (fromSec * srcRate).toLong()
+        while (!outputDone) {
+            if (!inputDone) {
+                val inIdx = codec.dequeueInputBuffer(10_000)
+                if (inIdx >= 0) {
+                    val buf = codec.getInputBuffer(inIdx)!!
+                    val sampleSize = extractor.readSampleData(buf, 0)
+                    if (sampleSize < 0) {
+                        codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                    } else {
+                        codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                        extractor.advance()
                     }
                 }
             }
-        } finally {
-            runCatching { codec.stop() }
-            runCatching { codec.release() }
+            val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+            when {
+                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    val outFmt = codec.outputFormat
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                        pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                    }
+                    if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    }
+                    if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                    }
+                    idleCount = 0
+                }
+                outIdx >= 0 -> {
+                    idleCount = 0
+                    val outBuf = codec.getOutputBuffer(outIdx)
+                    val sec = if (info.presentationTimeUs >= 0L) info.presentationTimeUs / 1_000_000.0 else curFrame.toDouble() / srcRate
+                    if (outBuf != null && info.size > 0) {
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val chunk = convertToStereoFloat(outBuf, info.size, srcChannels, pcmEncoding)
+                        accumulateBlock(chunk, sec)
+                        curFrame += chunk.size / 2
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 || sec > toSec + 0.5) {
+                        outputDone = true
+                    }
+                }
+                else -> {
+                    idleCount++
+                    if (idleCount > if (inputDone) 150 else 500) outputDone = true
+                }
+            }
         }
-
-        val combined = FloatArray(totalFloats)
-        var pos = 0
-        for (c in outChunks) {
-            System.arraycopy(c, 0, combined, pos, c.size)
-            pos += c.size
-        }
-        val resampled = if (srcRate == targetRate || srcRate <= 0) combined else resampleStereo(combined, srcRate, targetRate)
-        return DecodedAudio(targetRate, 2, resampled)
+        return peaks.map { it.coerceIn(0f, 1f) }
     } catch (_: Throwable) {
-        return null
+        return List(buckets) { 0f }
     } finally {
+        runCatching { codec?.stop() }
+        runCatching { codec?.release() }
         runCatching { extractor.release() }
     }
 }
@@ -488,13 +942,6 @@ private fun createAudioDecoder(mime: String, format: MediaFormat): MediaCodec? {
         if (configured != null) return configured
     }
     return null
-}
-
-private fun decodeWavFile(file: File, targetRate: Int): DecodedAudio? {
-    val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
-    val (srcRate, stereo) = WavParser.decodeToStereoFloat(bytes) ?: return null
-    val resampled = if (srcRate == targetRate || srcRate <= 0) stereo else resampleStereo(stereo, srcRate, targetRate)
-    return DecodedAudio(targetRate, 2, resampled)
 }
 
 private fun convertToStereoFloat(buf: ByteBuffer, size: Int, channels: Int, encoding: Int): FloatArray {
@@ -535,23 +982,6 @@ private fun convertToStereoFloat(buf: ByteBuffer, size: Int, channels: Int, enco
         }
         out[i * 2] = l
         out[i * 2 + 1] = r
-    }
-    return out
-}
-
-private fun resampleStereo(src: FloatArray, srcRate: Int, dstRate: Int): FloatArray {
-    val srcFrames = src.size / 2
-    if (srcFrames == 0) return FloatArray(0)
-    val dstFrames = ((srcFrames.toLong() * dstRate) / srcRate).toInt().coerceAtLeast(1)
-    val out = FloatArray(dstFrames * 2)
-    val ratio = srcRate.toDouble() / dstRate.toDouble()
-    for (i in 0 until dstFrames) {
-        val pos = i * ratio
-        val i0 = pos.toInt().coerceIn(0, srcFrames - 1)
-        val i1 = (i0 + 1).coerceIn(0, srcFrames - 1)
-        val f = (pos - i0).toFloat()
-        out[i * 2] = src[i0 * 2] * (1f - f) + src[i1 * 2] * f
-        out[i * 2 + 1] = src[i0 * 2 + 1] * (1f - f) + src[i1 * 2 + 1] * f
     }
     return out
 }

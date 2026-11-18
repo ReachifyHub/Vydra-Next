@@ -20,7 +20,7 @@ class WhisperFeatureAndModelsTest {
         try {
             SpeechRuntime.dataRootDir = tempRoot.absolutePath
             val initial = speechModels()
-            assertEquals(listOf("whisper-tiny", "whisper-base"), initial.map { it.id })
+            assertEquals(listOf("whisper-base", "whisper-small"), initial.map { it.id })
             for (m in initial) {
                 assertFalse("${m.id} should not be installed initially", m.installed)
                 assertTrue("${m.id} size should be > 0", m.size > 0uL)
@@ -28,29 +28,40 @@ class WhisperFeatureAndModelsTest {
                 assertEquals(3, m.files.size)
             }
 
-            // Simulate exact downloaded tiny model files on disk
-            val tiny = initial.first { it.id == "whisper-tiny" }
-            val tinyDir = File(tiny.dir).apply { mkdirs() }
-            for (f in tiny.files) {
-                RandomAccessFile(File(tinyDir, f.name), "rw").use { raf ->
+            // Simulate exact downloaded base model files on disk
+            val base = initial.first { it.id == "whisper-base" }
+            val baseDir = File(base.dir).apply { mkdirs() }
+            for (f in base.files) {
+                RandomAccessFile(File(baseDir, f.name), "rw").use { raf ->
                     raf.setLength(f.size.toLong())
                 }
             }
-            val afterTiny = speechModels().associateBy { it.id }
-            assertTrue(afterTiny.getValue("whisper-tiny").installed)
-            assertEquals(0uL, afterTiny.getValue("whisper-tiny").missing)
-            assertFalse(afterTiny.getValue("whisper-base").installed)
-            assertTrue(afterTiny.getValue("whisper-base").missing > 0uL)
+            val afterBase = speechModels().associateBy { it.id }
+            assertTrue(afterBase.getValue("whisper-base").installed)
+            assertEquals(0uL, afterBase.getValue("whisper-base").missing)
+            assertFalse(afterBase.getValue("whisper-small").installed)
+            assertTrue(afterBase.getValue("whisper-small").missing > 0uL)
 
             // Corrupt/partial single file drops installed back to false
-            File(tinyDir, tiny.files.first().name).writeBytes(ByteArray(128))
-            val partialTiny = speechModels().first { it.id == "whisper-tiny" }
-            assertFalse(partialTiny.installed)
-            assertEquals(tiny.files.first().size, partialTiny.missing)
+            File(baseDir, base.files.first().name).writeBytes(ByteArray(128))
+            val partialBase = speechModels().first { it.id == "whisper-base" }
+            assertFalse(partialBase.installed)
+            assertEquals(base.files.first().size, partialBase.missing)
         } finally {
             SpeechRuntime.dataRootDir = prevRoot
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun parseConfigUsesCorrectDefaultsForBaseAndSmall() {
+        val baseCfg = WhisperEngine.parseConfig(emptyMap(), "whisper-base")
+        assertEquals(6, baseCfg.nTextLayer)
+        assertEquals(512, baseCfg.nTextState)
+
+        val smallCfg = WhisperEngine.parseConfig(emptyMap(), "whisper-small")
+        assertEquals(12, smallCfg.nTextLayer)
+        assertEquals(768, smallCfg.nTextState)
     }
 
     @Test

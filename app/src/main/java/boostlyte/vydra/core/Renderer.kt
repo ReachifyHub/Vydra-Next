@@ -85,7 +85,7 @@ class Renderer(
     }
 
     fun mix(start: Long, frames: UInt): ByteArray {
-        val count = frames.toInt().coerceIn(0, 480_000)
+        val count = frames.toInt().coerceIn(0, 1_440_000)
         val outBytes = ByteArray(count * 8) // 2 float channels * 4 bytes
         if (count == 0) return outBytes
 
@@ -118,8 +118,24 @@ class Renderer(
         for (c in allClips) {
             if (c.end <= winStartTick || c.start >= winEndTick) continue
             val item = snapshot.items[c.itemId] ?: continue
-            val audio = RenderCaches.getAudio(item.path, rate) ?: continue
-            if (audio.frameCount == 0) continue
+            val audio = RenderCaches.getAudioSource(item.path, rate) ?: continue
+            val chunkFrames = audio.chunkFrames.toLong().coerceAtLeast(1L)
+            var cachedChunkIdx = -1L
+            var cachedChunk: FloatArray? = null
+
+            fun readStereoFrame(frameIdx: Long): Pair<Float, Float> {
+                if (frameIdx < 0L) return 0f to 0f
+                val ci = frameIdx / chunkFrames
+                if (ci != cachedChunkIdx) {
+                    cachedChunkIdx = ci
+                    cachedChunk = audio.getChunk(ci)
+                }
+                val chunk = cachedChunk ?: return 0f to 0f
+                val localIdx = (frameIdx - ci * chunkFrames).toInt()
+                val validFrames = chunk.size / 2
+                if (localIdx < 0 || localIdx >= validFrames) return 0f to 0f
+                return chunk[localIdx * 2] to chunk[localIdx * 2 + 1]
+            }
 
             val spd = abs(c.speed).coerceIn(0.1, 10.0)
             val vol = c.volume.toFloat().coerceIn(0f, 2f)
@@ -141,11 +157,13 @@ class Renderer(
                 }
                 val srcTick = c.sourceIn + (relTick * spd).roundToLong()
                 val srcPos = (srcTick.toDouble() / TPS) * rate
-                val s0 = srcPos.toInt().coerceIn(0, audio.frameCount - 1)
-                val s1 = (s0 + 1).coerceIn(0, audio.frameCount - 1)
+                val s0 = srcPos.toLong().coerceAtLeast(0L)
+                val s1 = s0 + 1L
                 val frac = (srcPos - s0).toFloat()
-                val l = audio.samples[s0 * 2] * (1f - frac) + audio.samples[s1 * 2] * frac
-                val r = audio.samples[s0 * 2 + 1] * (1f - frac) + audio.samples[s1 * 2 + 1] * frac
+                val (l0, r0) = readStereoFrame(s0)
+                val (l1, r1) = readStereoFrame(s1)
+                val l = l0 * (1f - frac) + l1 * frac
+                val r = r0 * (1f - frac) + r1 * frac
                 outBuf[i * 2] += l * gain
                 outBuf[i * 2 + 1] += r * gain
             }
@@ -227,29 +245,7 @@ class Renderer(
         if (count == 0 || to <= from) return List(count) { 0f }
         val rec = snapshot.items[item.toLong()] ?: return List(count) { 0f }
         if (rec.path.isEmpty() || !rec.hasAudio) return List(count) { 0f }
-        val audio = RenderCaches.getAudio(rec.path, snapshot.sampleRate) ?: return List(count) { 0f }
-        if (audio.frameCount == 0) return List(count) { 0f }
-
-        val out = ArrayList<Float>(count)
-        val startFrame = ((from.toDouble() / TPS) * audio.sampleRate).toInt().coerceIn(0, audio.frameCount - 1)
-        val endFrame = ((to.toDouble() / TPS) * audio.sampleRate).toInt().coerceIn(startFrame + 1, audio.frameCount)
-        val span = (endFrame - startFrame).coerceAtLeast(1)
-        for (b in 0 until count) {
-            val f0 = startFrame + (b.toLong() * span / count).toInt()
-            val f1 = (startFrame + ((b + 1).toLong() * span / count).toInt()).coerceIn(f0 + 1, audio.frameCount)
-            val step = max(1, (f1 - f0) / 32)
-            var peak = 0f
-            var i = f0
-            while (i < f1) {
-                val l = abs(audio.samples[i * 2])
-                val r = abs(audio.samples[i * 2 + 1])
-                if (l > peak) peak = l
-                if (r > peak) peak = r
-                i += step
-            }
-            out.add(peak.coerceIn(0f, 1f))
-        }
-        return out
+        return RenderCaches.computePeaks(rec.path, snapshot.sampleRate, from, to, count)
     }
 
     private fun renderMainLane(

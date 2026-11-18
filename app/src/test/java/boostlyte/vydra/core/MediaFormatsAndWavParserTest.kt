@@ -3,6 +3,7 @@ package boostlyte.vydra.core
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -133,6 +134,61 @@ class MediaFormatsAndWavParserTest {
         val expectedVideo = listOf("mp4", "mov", "mkv", "webm", "3gp", "m4v", "avi", "ts", "mts", "m2ts", "flv", "wmv", "mpg", "mpeg", "ogv")
         for (ext in expectedVideo) {
             assertTrue("Expected video ext '$ext' supported", ext in MediaProber.videoExt)
+        }
+    }
+
+    @Test
+    fun streamsLongWavPastTenSecondsWithoutTruncation() {
+        val sampleRate = 16_000
+        val totalSeconds = 14
+        val totalFrames = sampleRate * totalSeconds
+        // First 11s silent, seconds 11..14 have 0.5 amplitude (PCM16 = 16384)
+        val pcm = ByteArray(totalFrames * 2)
+        val quietEnd = sampleRate * 11
+        for (i in quietEnd until totalFrames) {
+            pcm[i * 2] = (16384 and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((16384 ushr 8) and 0xFF).toByte()
+        }
+        val wavBytes = buildWav(
+            listOf(
+                "fmt " to buildFmtPayload(audioFormat = 1, channels = 1, sampleRate = sampleRate, bitsPerSample = 16),
+                "data" to pcm,
+            ),
+        )
+        val tmpDir = Files.createTempDirectory("vydra_long_wav_test").toFile()
+        val wavFile = java.io.File(tmpDir, "long_test.wav")
+        try {
+            wavFile.writeBytes(wavBytes)
+            val meta = WavParser.parseMetadata(wavFile)
+            assertNotNull(meta)
+            assertTrue(WavParser.isUncompressedPcm(meta!!))
+            assertEquals(totalFrames.toLong(), meta.totalFrames)
+
+            // Read window strictly past 10s (at 12.0s)
+            val win = WavParser.readStereoFloatWindow(
+                file = wavFile,
+                meta = meta,
+                startSrcFrame = (sampleRate * 12).toLong(),
+                srcFrameCount = 512,
+            )
+            assertNotNull(win)
+            assertEquals(512 * 2, win!!.size)
+            assertEquals(0.5f, win[0], 1e-4f)
+            assertEquals(0.5f, win[1], 1e-4f)
+
+            // Verify Renderer.mix at 12.0s (beyond old 10s cap) mixes real audio
+            val s = MobileSession()
+            s.start(tmpDir.absolutePath)
+            s.newProject("LongWavTest", 1080u, 1920u, 30u)
+            val ids = s.addAudio(listOf(wavFile.absolutePath))
+            assertEquals(1, ids.size)
+            val r = s.renderer()
+            val mixedBytes = r.mix(start = 12L * 48_000L, frames = 48_000u)
+            assertEquals(48_000 * 8, mixedBytes.size)
+            val bb = ByteBuffer.wrap(mixedBytes).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(0.5f, bb.getFloat(1000 * 4), 1e-3f)
+        } finally {
+            tmpDir.deleteRecursively()
         }
     }
 }

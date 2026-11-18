@@ -44,37 +44,9 @@ fun speechModels(): List<ModelPackage> {
     }
     val specs = listOf(
         ModelSpec(
-            id = "whisper-tiny",
-            name = "Whisper Tiny",
-            description = "Fast multilingual Whisper speech recognition (INT8 ONNX).",
-            license = "MIT",
-            source = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny",
-            dir = File(root, "models/whisper-tiny"),
-            files = listOf(
-                ModelFile(
-                    name = "tiny-encoder.int8.onnx",
-                    url = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/main/tiny-encoder.int8.onnx",
-                    sha256 = "d24fb083ae3b1041fc24e97971d60e280c9342201fbb67b0ab428a8b4a51a434",
-                    size = 12_937_772uL,
-                ),
-                ModelFile(
-                    name = "tiny-decoder.int8.onnx",
-                    url = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/main/tiny-decoder.int8.onnx",
-                    sha256 = "d2fece8dd42771f1df975c6c0445770d0c292bf7547c2cae04a6c0cc57540925",
-                    size = 89_855_401uL,
-                ),
-                ModelFile(
-                    name = "tiny-tokens.txt",
-                    url = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/main/tiny-tokens.txt",
-                    sha256 = "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
-                    size = 816_730uL,
-                ),
-            ),
-        ),
-        ModelSpec(
             id = "whisper-base",
             name = "Whisper Base",
-            description = "More accurate multilingual Whisper speech recognition (INT8 ONNX).",
+            description = "Fast multilingual Whisper speech recognition (INT8 ONNX).",
             license = "MIT",
             source = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base",
             dir = File(root, "models/whisper-base"),
@@ -94,6 +66,34 @@ fun speechModels(): List<ModelPackage> {
                 ModelFile(
                     name = "base-tokens.txt",
                     url = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt",
+                    sha256 = "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+                    size = 816_730uL,
+                ),
+            ),
+        ),
+        ModelSpec(
+            id = "whisper-small",
+            name = "Whisper Small",
+            description = "More accurate multilingual Whisper speech recognition (INT8 ONNX).",
+            license = "MIT",
+            source = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small",
+            dir = File(root, "models/whisper-small"),
+            files = listOf(
+                ModelFile(
+                    name = "small-encoder.int8.onnx",
+                    url = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-encoder.int8.onnx",
+                    sha256 = "9989b77cc1d7e20c204a9e2d699a8da11c2563dd711711b12d03b085883ee293",
+                    size = 112_442_229uL,
+                ),
+                ModelFile(
+                    name = "small-decoder.int8.onnx",
+                    url = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-decoder.int8.onnx",
+                    sha256 = "acad50b5c782696e91b55914cc5ab4f756f1532f76e22aa6fc615f39fb69a8ee",
+                    size = 262_226_114uL,
+                ),
+                ModelFile(
+                    name = "small-tokens.txt",
+                    url = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-tokens.txt",
                     sha256 = "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
                     size = 816_730uL,
                 ),
@@ -336,43 +336,74 @@ object SpeechAndCaptions {
                             val frac = 0.25 + 0.72 * (wIdx.toDouble() / windows.size.toDouble())
                             job.status = CaptionStatus(frac.coerceIn(0.25, 0.97), stage, false, null, results.size.toUInt())
 
-                            val sampleCount = (win.second - win.first).toInt().coerceAtLeast(1)
-                            val rawBytes = renderer.mix(win.first, sampleCount.toUInt())
-                            val fb = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-                            val stereo = FloatArray(fb.remaining())
-                            fb.get(stereo)
-                            val frames = stereo.size / 2
-                            val mono16k = WhisperFeatureExtractor.stereoToMono16k(stereo, frames, rate)
+                            var subStart = win.first
+                            var passes = 0
+                            var emptyHops = 0
+                            while (subStart < win.second - rate / 4 && passes < 24) {
+                                if (job.cancelled.get()) {
+                                    job.status = CaptionStatus(1.0, "Cancelled", true, "cancelled", 0u)
+                                    return@Thread
+                                }
+                                passes++
+                                val subEnd = min(win.second, subStart + 28L * rate)
+                                val stereo = mixRangeStereo(renderer, subStart, subEnd - subStart, rate)
+                                val frames = stereo.size / 2
+                                if (frames <= 0) break
+                                val mono16k = WhisperFeatureExtractor.stereoToMono16k(stereo, frames, rate)
 
-                            val segments = whisper.transcribeWindow(
-                                mono16k = mono16k,
-                                language = language,
-                                isCancelled = { job.cancelled.get() },
-                            )
-                            val winStartSec = win.first.toDouble() / rate.toDouble()
-                            for (seg in segments) {
-                                val lines = splitSentences(seg.text)
-                                if (lines.isEmpty()) continue
-                                val totalChars = lines.sumOf { it.length }.coerceAtLeast(1)
-                                val segStartTick = ((winStartSec + seg.startSec) * TPS).toLong().coerceIn(0L, totalDur)
-                                val segEndTick = ((winStartSec + seg.endSec) * TPS).toLong().coerceIn(segStartTick + TPS / 5, totalDur)
-                                val segDurTick = segEndTick - segStartTick
-                                var cursor = segStartTick
-                                for ((lIdx, line) in lines.withIndex()) {
-                                    val lineEnd = if (lIdx == lines.lastIndex) {
-                                        segEndTick
-                                    } else {
-                                        val d = (segDurTick.toDouble() * line.length / totalChars).toLong().coerceAtLeast(TPS / 4)
-                                        min(segEndTick, cursor + d)
-                                    }
-                                    if (lineEnd > cursor) {
-                                        val overlapsTts = speechSpans.any { cursor < it.second && lineEnd > it.first }
-                                        if (!overlapsTts) {
-                                            results += CaptionRecord(alloc++, cursor, lineEnd - cursor, line)
+                                val segments = whisper.transcribeWindow(
+                                    mono16k = mono16k,
+                                    language = language,
+                                    isCancelled = { job.cancelled.get() },
+                                )
+                                val subStartSec = subStart.toDouble() / rate.toDouble()
+                                if (segments.isEmpty()) {
+                                    // If a long voiced block returned empty early, hop past the quiet lead-in once or twice.
+                                    if (emptyHops < 3 && win.second - subStart > 4L * rate) {
+                                        val nextVoiced = nextVoicedSample(bucketRms, bucketSamples, subStart + 2L * rate, win.second, 0.003f)
+                                        if (nextVoiced != null && nextVoiced > subStart) {
+                                            emptyHops++
+                                            subStart = nextVoiced
+                                            continue
                                         }
                                     }
-                                    cursor = lineEnd
+                                    break
                                 }
+
+                                var lastSegEndSec = 0.0
+                                for (seg in segments) {
+                                    if (seg.endSec > lastSegEndSec) lastSegEndSec = seg.endSec
+                                    val lines = splitSentences(seg.text)
+                                    if (lines.isEmpty()) continue
+                                    val totalChars = lines.sumOf { it.length }.coerceAtLeast(1)
+                                    val segStartTick = ((subStartSec + seg.startSec) * TPS).toLong().coerceIn(0L, totalDur)
+                                    val segEndTick = ((subStartSec + seg.endSec) * TPS).toLong().coerceIn(segStartTick + TPS / 5, totalDur)
+                                    val segDurTick = segEndTick - segStartTick
+                                    var cursor = segStartTick
+                                    for ((lIdx, line) in lines.withIndex()) {
+                                        val lineEnd = if (lIdx == lines.lastIndex) {
+                                            segEndTick
+                                        } else {
+                                            val d = (segDurTick.toDouble() * line.length / totalChars).toLong().coerceAtLeast(TPS / 4)
+                                            min(segEndTick, cursor + d)
+                                        }
+                                        if (lineEnd > cursor) {
+                                            val overlapsTts = speechSpans.any { cursor < it.second && lineEnd > it.first }
+                                            if (!overlapsTts) {
+                                                results += CaptionRecord(alloc++, cursor, lineEnd - cursor, line)
+                                            }
+                                        }
+                                        cursor = lineEnd
+                                    }
+                                }
+
+                                // If Whisper emitted <|endoftext|> well before the end of the voiced window,
+                                // advance to the end of its last transcribed timestamp and continue.
+                                val consumedSamples = (lastSegEndSec * rate).toLong().coerceAtLeast((rate / 2).toLong())
+                                val nextCursor = subStart + consumedSamples
+                                if (nextCursor >= win.second - rate) break
+                                val remVoiced = nextVoicedSample(bucketRms, bucketSamples, nextCursor, win.second, 0.003f) ?: break
+                                subStart = max(nextCursor, remVoiced - (rate / 5))
                             }
                         }
                     }
@@ -407,6 +438,45 @@ object SpeechAndCaptions {
         return false
     }
 
+    private fun mixRangeStereo(
+        renderer: Renderer,
+        startSample: Long,
+        totalSamples: Long,
+        rate: Int,
+    ): FloatArray {
+        val total = totalSamples.coerceIn(0L, 30L * rate).toInt()
+        if (total == 0) return FloatArray(0)
+        val out = FloatArray(total * 2)
+        val chunkLimit = (4L * rate).toInt().coerceAtLeast(8192)
+        var offset = 0
+        while (offset < total) {
+            val n = min(chunkLimit, total - offset)
+            val bytes = renderer.mix(startSample + offset, n.toUInt())
+            val fb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+            val avail = min(n * 2, fb.remaining())
+            fb.get(out, offset * 2, avail)
+            offset += n
+        }
+        return out
+    }
+
+    private fun nextVoicedSample(
+        bucketRms: List<Float>,
+        bucketSamples: Int,
+        fromSample: Long,
+        untilSample: Long,
+        threshold: Float,
+    ): Long? {
+        val startBucket = (fromSample / bucketSamples).toInt().coerceAtLeast(0)
+        val endBucket = min(bucketRms.size, ((untilSample + bucketSamples - 1) / bucketSamples).toInt())
+        for (b in startBucket until endBucket) {
+            if (bucketRms[b] > threshold) {
+                return max(fromSample, b.toLong() * bucketSamples)
+            }
+        }
+        return null
+    }
+
     internal fun buildVoicedWindows(
         bucketRms: List<Float>,
         rate: Int,
@@ -414,7 +484,7 @@ object SpeechAndCaptions {
         totalSamples: Long,
     ): List<Pair<Long, Long>> {
         if (bucketRms.isEmpty()) return emptyList()
-        val threshold = 0.008f
+        val threshold = 0.003f
         val maxWindowBuckets = 280 // 28.0 seconds at 100ms buckets
         val padBuckets = 3         // 300ms context padding before/after speech
         val windows = mutableListOf<Pair<Long, Long>>()
@@ -435,8 +505,8 @@ object SpeechAndCaptions {
                     silenceRun = 0
                 } else {
                     silenceRun++
-                    // Close window cleanly after >= 1.2s of silence
-                    if (silenceRun >= 12) break
+                    // Close window cleanly after >= 1.4s of silence
+                    if (silenceRun >= 14) break
                 }
                 if (j - startBucket >= maxWindowBuckets) {
                     // Find quietest point inside the last 6 seconds to avoid splitting mid-word

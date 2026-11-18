@@ -457,17 +457,20 @@ internal class WhisperEngine private constructor(
             if (isCancelled()) return@use emptyList()
 
             val generated = mutableListOf<Int>()
-            val maxDecodeSteps = min(224, config.nTextCtx - 8)
+            val maxDecodeSteps = min(384, config.nTextCtx - 16)
             var lastTimestampTok = config.timestampBegin - 1
             var isFirstGenerated = true
             var lowEnergySilence = false
+            val windowRms = kotlin.math.sqrt(
+                mono16k.fold(0.0) { acc, v -> acc + v * v } / mono16k.size.coerceAtLeast(1)
+            ).toFloat()
 
             for (step in 0 until maxDecodeSteps) {
                 if (isCancelled()) return@use emptyList()
 
                 if (step == 0 && config.noSpeech in currentLogits.indices) {
                     val noSpeechProb = tokenProb(currentLogits, config.noSpeech)
-                    if (noSpeechProb > 0.72f) {
+                    if (noSpeechProb > 0.90f && windowRms < 0.015f) {
                         lowEnergySilence = true
                         break
                     }
@@ -589,11 +592,11 @@ internal class WhisperEngine private constructor(
         if (nVocab == 0 || tsBegin >= nVocab) return config.eot
         val maxTs = min(nVocab - 1, tsBegin + 1500)
 
-        // Force first generated token to be an initial timestamp (e.g. <|0.00|>)
+        // Force first generated token to be an initial timestamp within the first 10 seconds
         if (isFirstGenerated) {
             var bestTs = tsBegin
             var bestVal = Float.NEGATIVE_INFINITY
-            for (id in tsBegin..min(maxTs, tsBegin + 100)) {
+            for (id in tsBegin..min(maxTs, tsBegin + 500)) {
                 if (logits[id] > bestVal) {
                     bestVal = logits[id]
                     bestTs = id
@@ -721,7 +724,13 @@ internal class WhisperEngine private constructor(
         }
 
         fun open(modelId: String, dir: File): WhisperEngine {
-            val prefix = if (modelId == "whisper-tiny") "tiny" else "base"
+            val prefix = when (modelId) {
+                "whisper-tiny" -> "tiny"
+                "whisper-base" -> "base"
+                "whisper-small" -> "small"
+                "whisper-medium" -> "medium"
+                else -> "base"
+            }
             val encFile = File(dir, "$prefix-encoder.int8.onnx")
             val decFile = File(dir, "$prefix-decoder.int8.onnx")
             val tokFile = File(dir, "$prefix-tokens.txt")
@@ -753,7 +762,12 @@ internal class WhisperEngine private constructor(
         }
 
         internal fun parseConfig(meta: Map<String, String>, modelId: String): Config {
-            val isTiny = modelId == "whisper-tiny"
+            val (defaultLayers, defaultState) = when (modelId) {
+                "whisper-tiny" -> 4 to 384
+                "whisper-small" -> 12 to 768
+                "whisper-medium" -> 24 to 1024
+                else -> 6 to 512 // whisper-base
+            }
             val codes = meta["all_language_codes"]?.split(',')?.map { it.trim() }.orEmpty()
             val toks = meta["all_language_tokens"]?.split(',')?.mapNotNull { it.trim().toIntOrNull() }.orEmpty()
             val langMap = if (codes.isNotEmpty() && codes.size == toks.size) {
@@ -766,9 +780,9 @@ internal class WhisperEngine private constructor(
             return Config(
                 nMels = meta["n_mels"]?.toIntOrNull() ?: 80,
                 nAudioCtx = meta["n_audio_ctx"]?.toIntOrNull() ?: 1500,
-                nTextLayer = meta["n_text_layer"]?.toIntOrNull() ?: if (isTiny) 4 else 6,
+                nTextLayer = meta["n_text_layer"]?.toIntOrNull() ?: defaultLayers,
                 nTextCtx = meta["n_text_ctx"]?.toIntOrNull() ?: 448,
-                nTextState = meta["n_text_state"]?.toIntOrNull() ?: if (isTiny) 384 else 512,
+                nTextState = meta["n_text_state"]?.toIntOrNull() ?: defaultState,
                 sot = meta["sot"]?.toIntOrNull() ?: 50258,
                 eot = meta["eot"]?.toIntOrNull() ?: 50257,
                 translate = meta["translate"]?.toIntOrNull() ?: 50358,
