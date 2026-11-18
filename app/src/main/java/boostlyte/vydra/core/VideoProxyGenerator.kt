@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -56,7 +57,7 @@ object VideoProxyGenerator {
             ProxyProfile(
                 targetShortSide = 540,
                 fps = 30,
-                bitrateBps = 1_800_000,
+                bitrateBps = 1_650_000,
                 syncEveryFrames = 7,
             )
         }
@@ -78,7 +79,7 @@ object VideoProxyGenerator {
             if (shortSide > profile.targetShortSide) return true
             val approxBitrate = ((file.length() * 8_000.0) / durMs).roundToInt()
             shortSide >= MIN_SOURCE_SHORT_FOR_PROXY && approxBitrate > profile.bitrateBps * 2
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         } finally {
             runCatching { r.release() }
@@ -87,12 +88,14 @@ object VideoProxyGenerator {
 
     /**
      * Transcodes a fast video-only H.264 editing proxy with frequent keyframes and zero B-frames
-     * using GPU Surface-to-Surface decoding and encoding. Returns true on success.
+     * using GPU Surface-to-Surface decoding and encoding. Reports normalized 0f..1f progress
+     * via [onProgress] and returns true on success.
      */
     fun generateProxy(
         srcPath: String,
         outFile: File,
         profile: ProxyProfile,
+        onProgress: (Float) -> Unit = {},
         isCancelled: () -> Boolean,
     ): Boolean {
         val srcFile = File(srcPath)
@@ -134,48 +137,58 @@ object VideoProxyGenerator {
             val rawH = if (inFormat.containsKey(MediaFormat.KEY_HEIGHT)) inFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
             if (rawW <= 0 || rawH <= 0) return false
 
+            var durationUs = if (inFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                inFormat.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                0L
+            }
             var rotation = if (inFormat.containsKey(MediaFormat.KEY_ROTATION)) inFormat.getInteger(MediaFormat.KEY_ROTATION) else 0
-            if (rotation == 0) {
+            if (rotation == 0 || durationUs <= 0L) {
                 val r = MediaMetadataRetriever()
                 try {
                     r.setDataSource(srcPath)
-                    rotation = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                } catch (_: Exception) {
+                    if (rotation == 0) {
+                        rotation = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    }
+                    if (durationUs <= 0L) {
+                        durationUs = (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1_000L
+                    }
+                } catch (_: Throwable) {
                 } finally {
                     runCatching { r.release() }
                 }
             }
-            // Prevent decoder from applying rotation internally; preserve exact display rotation in muxer
             if (inFormat.containsKey(MediaFormat.KEY_ROTATION)) {
                 inFormat.setInteger(MediaFormat.KEY_ROTATION, 0)
             }
 
-            val rawShort = min(rawW, rawH).coerceAtLeast(2)
-            val targetShort = min(rawShort, profile.targetShortSide).coerceAtLeast(64)
-            val scale = targetShort.toDouble() / rawShort.toDouble()
-            val outW = align16((rawW * scale).roundToInt())
-            val outH = align16((rawH * scale).roundToInt())
-
             val srcFps = if (inFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                inFormat.getInteger(MediaFormat.KEY_FRAME_RATE).coerceIn(12, 120)
+                runCatching { inFormat.getInteger(MediaFormat.KEY_FRAME_RATE) }
+                    .getOrElse {
+                        runCatching { inFormat.getFloat(MediaFormat.KEY_FRAME_RATE).roundToInt() }.getOrDefault(30)
+                    }
+                    .coerceIn(12, 120)
             } else {
                 30
             }
             val targetFps = min(srcFps, profile.fps).coerceIn(15, 30)
             val minFrameIntervalUs = (1_000_000L / targetFps) - 1_000L
 
-            val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, profile.bitrateBps)
-                setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                }
-            }
+            val rawShort = min(rawW, rawH).coerceAtLeast(2)
+            val targetShort = min(rawShort, profile.targetShortSide).coerceAtLeast(64)
+            val scale = targetShort.toDouble() / rawShort.toDouble()
 
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val configured = configureAvcEncoder(
+                desiredW = (rawW * scale).roundToInt(),
+                desiredH = (rawH * scale).roundToInt(),
+                targetFps = targetFps,
+                bitrateBps = profile.bitrateBps,
+            ) ?: return false
+
+            encoder = configured.codec
+            val outW = configured.width
+            val outH = configured.height
+
             encInputSurface = encoder.createInputSurface()
             eglSurface = EglOesSurface(encInputSurface, outW, outH)
             encoder.start()
@@ -189,9 +202,7 @@ object VideoProxyGenerator {
             }
             decOutputSurface = Surface(surfaceTexture)
 
-            decoder = MediaCodec.createDecoderByType(mime)
-            decoder.configure(inFormat, decOutputSurface, null, 0)
-            decoder.start()
+            decoder = createConfiguredVideoDecoder(mime, inFormat, decOutputSurface) ?: return false
 
             muxer = MediaMuxer(tmpFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             if (rotation != 0) {
@@ -205,24 +216,27 @@ object VideoProxyGenerator {
             var lastEncodedPtsUs = -1L
             var lastMuxedPtsUs = -1L
             var encodedFrames = 0
+            var lastReportedPct = -1
             val decInfo = MediaCodec.BufferInfo()
             val encInfo = MediaCodec.BufferInfo()
             val stMatrix = FloatArray(16)
 
             fun drainEncoder(timeoutUs: Long) {
+                val enc = encoder ?: return
+                val mx = muxer ?: return
                 while (!encoderDone) {
-                    val outIdx = encoder.dequeueOutputBuffer(encInfo, timeoutUs)
+                    val outIdx = enc.dequeueOutputBuffer(encInfo, timeoutUs)
                     when {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (videoTrack < 0) {
-                                videoTrack = muxer.addTrack(encoder.outputFormat)
-                                muxer.start()
+                                videoTrack = mx.addTrack(enc.outputFormat)
+                                mx.start()
                                 muxerStarted = true
                             }
                         }
                         outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
                         outIdx >= 0 -> {
-                            val buf = encoder.getOutputBuffer(outIdx)
+                            val buf = enc.getOutputBuffer(outIdx)
                             if (buf != null && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encInfo.size > 0 && muxerStarted) {
                                 buf.position(encInfo.offset)
                                 buf.limit(encInfo.offset + encInfo.size)
@@ -231,10 +245,10 @@ object VideoProxyGenerator {
                                 val writeInfo = MediaCodec.BufferInfo().apply {
                                     set(encInfo.offset, encInfo.size, fixedPts, encInfo.flags)
                                 }
-                                muxer.writeSampleData(videoTrack, buf, writeInfo)
+                                mx.writeSampleData(videoTrack, buf, writeInfo)
                                 wroteVideoSamples++
                             }
-                            encoder.releaseOutputBuffer(outIdx, false)
+                            enc.releaseOutputBuffer(outIdx, false)
                             if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                                 encoderDone = true
                                 break
@@ -245,18 +259,22 @@ object VideoProxyGenerator {
                 }
             }
 
+            onProgress(0f)
             while (!encoderDone && !isCancelled()) {
                 if (!inputDone) {
                     val inIdx = decoder.dequeueInputBuffer(5_000L)
                     if (inIdx >= 0) {
-                        val inBuf = decoder.getInputBuffer(inIdx)!!
-                        val sampleSize = extractor.readSampleData(inBuf, 0)
-                        if (sampleSize < 0) {
-                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                            extractor.advance()
+                        val inBuf = decoder.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            inBuf.clear()
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
                         }
                     }
                 }
@@ -287,6 +305,14 @@ object VideoProxyGenerator {
                                 eglSurface.drawFrame(stMatrix, ptsUs * 1_000L)
                                 lastEncodedPtsUs = ptsUs
                                 encodedFrames++
+                                if (durationUs > 0L) {
+                                    val frac = (ptsUs.toFloat() / durationUs.toFloat()).coerceIn(0f, 0.99f)
+                                    val pct = (frac * 100f).toInt()
+                                    if (pct != lastReportedPct) {
+                                        lastReportedPct = pct
+                                        onProgress(frac)
+                                    }
+                                }
                             }
                         }
 
@@ -305,19 +331,24 @@ object VideoProxyGenerator {
             }
             muxer.stop()
             muxerStarted = false
-            return tmpFile.isFile && tmpFile.length() > 1024L && tmpFile.renameTo(outFile)
-        } catch (_: Exception) {
+            val ok = tmpFile.isFile && tmpFile.length() > 1024L && tmpFile.renameTo(outFile)
+            if (ok) onProgress(1f)
+            return ok
+        } catch (_: Throwable) {
             return false
         } finally {
+            // Stop and release codecs BEFORE freeing their attached Surfaces/SurfaceTexture to avoid native BufferQueue aborts.
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
             runCatching { decOutputSurface?.release() }
             runCatching { surfaceTexture?.release() }
             runCatching { stThread?.quitSafely() }
-            runCatching { decoder?.stop() }
-            runCatching { decoder?.release() }
+
             runCatching { encoder?.stop() }
             runCatching { encoder?.release() }
             runCatching { eglSurface?.release() }
             runCatching { encInputSurface?.release() }
+
             if (muxerStarted) {
                 runCatching { muxer?.stop() }
             }
@@ -325,6 +356,176 @@ object VideoProxyGenerator {
             runCatching { extractor.release() }
             if (tmpFile.exists()) runCatching { tmpFile.delete() }
         }
+    }
+
+    private data class ConfiguredEncoder(val codec: MediaCodec, val width: Int, val height: Int)
+
+    private fun configureAvcEncoder(
+        desiredW: Int,
+        desiredH: Int,
+        targetFps: Int,
+        bitrateBps: Int,
+    ): ConfiguredEncoder? {
+        val candidateCodecs = findAvcEncoderInfos()
+        val tryPrimary = listOfNotNull(
+            runCatching { MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull(),
+        )
+
+        // Try capabilities-aligned configuration first across candidate encoders
+        for (info in candidateCodecs) {
+            val vCaps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)?.videoCapabilities }.getOrNull()
+            val (w, h, br, fps) = fitEncoderParams(vCaps, desiredW, desiredH, targetFps, bitrateBps)
+            val attempt = tryOpenAvcEncoder(info.name, w, h, fps, br)
+            if (attempt != null) return ConfiguredEncoder(attempt, w, h)
+        }
+
+        // Generic fallback on platform default AVC encoder at conservative 360p aligned size
+        for (codec in tryPrimary) {
+            val w = align16(desiredW)
+            val h = align16(desiredH)
+            if (tryConfigureEncoderVariants(codec, w, h, targetFps, bitrateBps)) {
+                return ConfiguredEncoder(codec, w, h)
+            }
+            runCatching { codec.release() }
+        }
+        return null
+    }
+
+    private fun findAvcEncoderInfos(): List<MediaCodecInfo> {
+        val all = runCatching { MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos }.getOrNull() ?: return emptyList()
+        val matching = all.filter { info ->
+            info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
+        }
+        // Prefer hardware-accelerated encoders before software codecs
+        return matching.sortedBy { info ->
+            val n = info.name.lowercase()
+            when {
+                n.startsWith("omx.google.") || n.startsWith("c2.android.") -> 1
+                else -> 0
+            }
+        }
+    }
+
+    private data class FittedParams(val w: Int, val h: Int, val bitrate: Int, val fps: Int)
+
+    private fun fitEncoderParams(
+        caps: MediaCodecInfo.VideoCapabilities?,
+        desiredW: Int,
+        desiredH: Int,
+        desiredFps: Int,
+        desiredBitrate: Int,
+    ): FittedParams {
+        if (caps == null) {
+            return FittedParams(align16(desiredW), align16(desiredH), desiredBitrate, desiredFps)
+        }
+        val wAlign = caps.widthAlignment.coerceAtLeast(2)
+        val hAlign = caps.heightAlignment.coerceAtLeast(2)
+        val supportedW = caps.supportedWidths
+        val supportedH = caps.supportedHeights
+        var w = alignTo(((desiredW + wAlign / 2) / wAlign) * wAlign, wAlign)
+            .coerceIn(supportedW.lower, supportedW.upper)
+        var h = alignTo(((desiredH + hAlign / 2) / hAlign) * hAlign, hAlign)
+            .coerceIn(supportedH.lower, supportedH.upper)
+        w = alignDownToRange(w, wAlign, supportedW.lower, supportedW.upper)
+        h = alignDownToRange(h, hAlign, supportedH.lower, supportedH.upper)
+
+        var fps = desiredFps
+        if (!caps.isSizeSupported(w, h) || !caps.areSizeAndRateSupported(w, h, fps.toDouble())) {
+            val scaleDown = 0.75
+            val w2 = alignDownToRange((w * scaleDown).roundToInt(), wAlign, supportedW.lower, supportedW.upper)
+            val h2 = alignDownToRange((h * scaleDown).roundToInt(), hAlign, supportedH.lower, supportedH.upper)
+            if (caps.isSizeSupported(w2, h2)) {
+                w = w2
+                h = h2
+            }
+            if (!caps.areSizeAndRateSupported(w, h, fps.toDouble())) {
+                fps = min(fps, 24)
+            }
+        }
+        val brRange = caps.bitrateRange
+        val br = desiredBitrate.coerceIn(brRange.lower, brRange.upper)
+        return FittedParams(w, h, br, fps)
+    }
+
+    private fun alignTo(v: Int, align: Int): Int = ((v + align - 1) / align) * align
+
+    private fun alignDownToRange(v: Int, align: Int, minVal: Int, maxVal: Int): Int {
+        val clamped = v.coerceIn(minVal, maxVal)
+        val aligned = (clamped / align) * align
+        return if (aligned >= minVal) aligned else ((minVal + align - 1) / align) * align
+    }
+
+    private fun tryOpenAvcEncoder(name: String, w: Int, h: Int, fps: Int, bitrateBps: Int): MediaCodec? {
+        val codec = runCatching { MediaCodec.createByCodecName(name) }.getOrNull() ?: return null
+        if (tryConfigureEncoderVariants(codec, w, h, fps, bitrateBps)) return codec
+        runCatching { codec.release() }
+        return null
+    }
+
+    private fun tryConfigureEncoderVariants(
+        codec: MediaCodec,
+        w: Int,
+        h: Int,
+        fps: Int,
+        bitrateBps: Int,
+    ): Boolean {
+        val variants = listOf(true, false)
+        for (withMaxBFrames in variants) {
+            val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                if (withMaxBFrames && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+            }
+            val ok = runCatching {
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+            runCatching { codec.reset() }
+        }
+        return false
+    }
+
+    private fun createConfiguredVideoDecoder(
+        mime: String,
+        format: MediaFormat,
+        outputSurface: Surface,
+    ): MediaCodec? {
+        val primary = runCatching {
+            val c = MediaCodec.createDecoderByType(mime)
+            try {
+                c.configure(format, outputSurface, null, 0)
+                c.start()
+                c
+            } catch (t: Throwable) {
+                runCatching { c.release() }
+                throw t
+            }
+        }.getOrNull()
+        if (primary != null) return primary
+
+        val infos = runCatching { MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos }.getOrNull() ?: return null
+        for (info in infos) {
+            if (info.isEncoder) continue
+            if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
+            val fallback = runCatching {
+                val c = MediaCodec.createByCodecName(info.name)
+                try {
+                    c.configure(format, outputSurface, null, 0)
+                    c.start()
+                    c
+                } catch (t: Throwable) {
+                    runCatching { c.release() }
+                    throw t
+                }
+            }.getOrNull()
+            if (fallback != null) return fallback
+        }
+        return null
     }
 
     private fun align16(v: Int): Int = (((v + 8) / 16) * 16).coerceAtLeast(64)
@@ -376,7 +577,6 @@ private class EglOesSurface(
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
         .apply {
-            // Standard GL orientation: SurfaceTexture.getTransformMatrix handles Y-flip/crop
             put(
                 floatArrayOf(
                     -1f, -1f, 0f, 0f,

@@ -99,6 +99,7 @@ import kotlinx.coroutines.launch
 fun EditorScreen(ed: EditorController) {
     BackHandler {
         when {
+            ed.showAudioLibrary -> ed.showAudioLibrary = false
             ed.panel != null -> ed.panel = null
             ed.submenu != Submenu.None -> ed.submenu = Submenu.None
             ed.selectedClip != null || ed.selectedTransition != null || ed.selectedCaption != null -> ed.select(null)
@@ -113,17 +114,30 @@ fun EditorScreen(ed: EditorController) {
             .testTag("screen_editor"),
     ) {
         if (maxWidth >= 600.dp && maxWidth > maxHeight) SideBySide(ed) else Stacked(ed)
-        ed.busy?.let { BusyOverlay(it) }
+        if (ed.showAudioLibrary) AudioLibrarySheet(ed)
+        ed.busy?.let { BusyOverlay(it, ed.busyProgress) }
     }
 }
 
 @Composable
-private fun BusyOverlay(text: String) {
+private fun BusyOverlay(text: String, progress: Float?) {
     Box(Modifier.fillMaxSize().background(Fc.Scrim).clickable(enabled = true, onClick = {}), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            Modifier.padding(horizontal = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
             CircularProgressIndicator(color = Fc.Accent)
             Spacer(Modifier.height(16.dp))
             Text(text, style = FcType.Body, color = Fc.Title)
+            if (progress != null) {
+                Spacer(Modifier.height(12.dp))
+                androidx.compose.material3.LinearProgressIndicator(
+                    progress = { progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.width(220.dp).height(4.dp).clip(CircleShape),
+                    color = Fc.Accent,
+                    trackColor = Fc.Raised,
+                )
+            }
         }
     }
 }

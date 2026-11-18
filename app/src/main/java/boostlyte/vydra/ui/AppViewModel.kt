@@ -19,6 +19,10 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import boostlyte.vydra.VydraApplication
+import boostlyte.vydra.cloud.AccountState
+import boostlyte.vydra.cloud.SupabaseAuthResult
+import boostlyte.vydra.cloud.SupabaseProfileResult
+import boostlyte.vydra.cloud.SupabaseService
 import boostlyte.vydra.core.ExportQuality
 import boostlyte.vydra.core.ExportSettings
 import boostlyte.vydra.core.frameSizeFor
@@ -66,6 +70,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
     var engineProblem by mutableStateOf<String?>(null)
         private set
     val projects = Projects(app)
+    val supabase = SupabaseService(app)
+    var accountState by mutableStateOf(buildInitialAccountState())
+        private set
 
     var screen by mutableStateOf(Screen.Home)
         private set
@@ -103,11 +110,155 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                 .onSuccess { engine = it }
                 .onFailure { engineProblem = it.userMessage }
             refreshProjects()
+            if (supabase.currentSession() != null) {
+                refreshAccountProfile(silent = true)
+            }
         }
     }
 
     fun refreshProjects() {
         viewModelScope.launch { projectList = withContext(Dispatchers.IO) { projects.list() } }
+    }
+
+    private fun buildInitialAccountState(): AccountState {
+        val cfg = supabase.configStatus()
+        return AccountState(
+            configured = cfg.isConfigured,
+            profile = supabase.currentProfile(),
+        )
+    }
+
+    fun clearAccountStatus() {
+        accountState = accountState.copy(statusMessage = null, isError = false)
+    }
+
+    fun refreshAccountProfile(silent: Boolean = false) {
+        if (accountState.busy) return
+        if (supabase.currentSession() == null) {
+            accountState = buildInitialAccountState()
+            return
+        }
+        if (!silent) {
+            accountState = accountState.copy(busy = true, statusMessage = "Refreshing profile…", isError = false)
+        }
+        viewModelScope.launch {
+            when (val res = supabase.fetchProfile()) {
+                is SupabaseProfileResult.Loaded -> {
+                    accountState = accountState.copy(
+                        busy = false,
+                        profile = res.profile,
+                        statusMessage = if (silent) null else "Profile updated.",
+                        isError = false,
+                    )
+                }
+                is SupabaseProfileResult.AuthRequired -> {
+                    accountState = accountState.copy(
+                        busy = false,
+                        profile = null,
+                        statusMessage = if (silent) null else res.message,
+                        isError = !silent,
+                    )
+                }
+                is SupabaseProfileResult.Error -> {
+                    accountState = accountState.copy(
+                        busy = false,
+                        statusMessage = if (silent) null else res.message,
+                        isError = !silent,
+                    )
+                }
+            }
+        }
+    }
+
+    fun signInAccount(email: String, password: String) {
+        if (accountState.busy) return
+        accountState = accountState.copy(busy = true, statusMessage = "Signing in…", isError = false)
+        viewModelScope.launch {
+            when (val res = supabase.signIn(email, password)) {
+                is SupabaseAuthResult.SignedIn -> {
+                    accountState = accountState.copy(
+                        busy = false,
+                        profile = res.session.profile,
+                        statusMessage = "Welcome back, ${res.session.profile.effectiveName}!",
+                        isError = false,
+                    )
+                    tell("Signed in as ${res.session.profile.email}")
+                }
+                is SupabaseAuthResult.ConfirmationPending -> {
+                    accountState = accountState.copy(busy = false, statusMessage = res.message, isError = false)
+                }
+                is SupabaseAuthResult.Error -> {
+                    accountState = accountState.copy(busy = false, statusMessage = res.message, isError = true)
+                }
+            }
+        }
+    }
+
+    fun signUpAccount(email: String, password: String, displayName: String) {
+        if (accountState.busy) return
+        accountState = accountState.copy(busy = true, statusMessage = "Creating account…", isError = false)
+        viewModelScope.launch {
+            when (val res = supabase.signUp(email, password, displayName)) {
+                is SupabaseAuthResult.SignedIn -> {
+                    accountState = accountState.copy(
+                        busy = false,
+                        profile = res.session.profile,
+                        statusMessage = "Account created! Welcome, ${res.session.profile.effectiveName}.",
+                        isError = false,
+                    )
+                    tell("Account created")
+                }
+                is SupabaseAuthResult.ConfirmationPending -> {
+                    accountState = accountState.copy(busy = false, statusMessage = res.message, isError = false)
+                }
+                is SupabaseAuthResult.Error -> {
+                    accountState = accountState.copy(busy = false, statusMessage = res.message, isError = true)
+                }
+            }
+        }
+    }
+
+    fun updateProfileDisplayName(newName: String) {
+        if (accountState.busy) return
+        accountState = accountState.copy(busy = true, statusMessage = "Saving profile…", isError = false)
+        viewModelScope.launch {
+            when (val res = supabase.updateDisplayName(newName)) {
+                is SupabaseProfileResult.Loaded -> {
+                    accountState = accountState.copy(
+                        busy = false,
+                        profile = res.profile,
+                        statusMessage = "Display name updated.",
+                        isError = false,
+                    )
+                    tell("Profile saved")
+                }
+                is SupabaseProfileResult.AuthRequired -> {
+                    accountState = accountState.copy(
+                        busy = false,
+                        profile = null,
+                        statusMessage = res.message,
+                        isError = true,
+                    )
+                }
+                is SupabaseProfileResult.Error -> {
+                    accountState = accountState.copy(busy = false, statusMessage = res.message, isError = true)
+                }
+            }
+        }
+    }
+
+    fun signOutAccount() {
+        if (accountState.busy) return
+        viewModelScope.launch {
+            supabase.signOut()
+            accountState = accountState.copy(
+                busy = false,
+                profile = null,
+                statusMessage = "Signed out.",
+                isError = false,
+            )
+            tell("Signed out")
+        }
     }
 
     // ---- EditorHost ----

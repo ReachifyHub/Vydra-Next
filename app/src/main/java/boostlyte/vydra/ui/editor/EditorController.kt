@@ -116,9 +116,14 @@ class EditorController(
     var basePlayerPx = 0f
     /** The side-by-side layout's player width fraction. */
     var sideFraction by mutableFloatStateOf(0f)
-    /** Busy with something the user waits for (importing media). */
+    /** Busy with something the user waits for (importing media, optimizing preview). */
     var busy by mutableStateOf<String?>(null)
         private set
+    /** Optional 0f..1f progress shown on the blocking loading overlay. */
+    var busyProgress by mutableStateOf<Float?>(null)
+        private set
+    /** Whether the in-app device audio library sheet is open. */
+    var showAudioLibrary by mutableStateOf(false)
     /** Background editing proxies are currently being prepared for smoother preview. */
     var optimizingPreview by mutableStateOf(false)
         private set
@@ -134,6 +139,7 @@ class EditorController(
     private var saveJob: Job? = null
     private var proxyJob: Job? = null
     private val proxyDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val proxyMutex = kotlinx.coroutines.sync.Mutex()
     private var lastSaved = -1L
 
     /** The preview's longest side in pixels (set by the preview from its size). */
@@ -200,8 +206,14 @@ class EditorController(
         newRenderer()
         if (fresh) save()
         lastSaved = t.revision.toLong()
-        requestFrame(playhead, draft = false)
-        scheduleProxies()
+        if (!fresh) {
+            scope.launch {
+                val needed = prepareProxiesBlocking(updateBusy = true)
+                if (needed) refresh()
+            }
+        } else {
+            requestFrame(playhead, draft = false)
+        }
     }
 
     private suspend fun refreshStatus() {
@@ -280,50 +292,94 @@ class EditorController(
     fun scheduleProxies() {
         if (proxyJob?.isActive == true) return
         proxyJob = scope.launch {
-            val profile = VideoProxyGenerator.profileForDevice(projects.appContext)
-            val skippedOrFailed = HashSet<ULong>()
-            var updatedAny = false
-            try {
-                while (isActive) {
-                    val pending = runCatching { engine.command { videoItemsForProxy() } }.getOrDefault(emptyList())
-                    val proxyDir = project.proxyDir
-                    val next = pending.firstOrNull { (id, srcPath) ->
-                        if (id in skippedOrFailed) return@firstOrNull false
-                        val outFile = File(proxyDir, "proxy_${id}.mp4")
-                        if (outFile.isFile && outFile.length() > 1024L) {
-                            true
-                        } else {
-                            VideoProxyGenerator.shouldCreateProxy(srcPath, profile)
-                        }
-                    } ?: break
+            prepareProxiesBlocking(updateBusy = false)
+        }
+    }
 
-                    optimizingPreview = true
-                    val (itemId, srcPath) = next
-                    val outFile = File(proxyDir, "proxy_${itemId}.mp4")
-                    val ready = withContext(proxyDispatcher) {
-                        if (outFile.isFile && outFile.length() > 1024L) {
-                            true
-                        } else {
-                            VideoProxyGenerator.generateProxy(srcPath, outFile, profile) { !isActive }
-                        }
-                    }
-                    if (!isActive) break
-                    if (ready && outFile.isFile) {
-                        val changed = runCatching { engine.command { setProxyPath(itemId, outFile.absolutePath) } }.getOrDefault(false)
-                        if (changed) {
-                            updatedAny = true
-                            refresh()
-                        } else {
-                            skippedOrFailed += itemId
-                        }
+    /**
+     * Generates smooth-playback proxies for any unproxied videos on the timeline.
+     * When [updateBusy] is true (e.g. right after import/replace), updates the blocking
+     * loading overlay progress before allowing the user to edit or scrub.
+     * Returns true if any proxy path was attached.
+     */
+    private suspend fun prepareProxiesBlocking(updateBusy: Boolean): Boolean {
+        if (!proxyMutex.tryLock()) return false
+        var updatedAny = false
+        try {
+            val profile = withContext(Dispatchers.IO) { VideoProxyGenerator.profileForDevice(projects.appContext) }
+            val pending = runCatching { engine.command { videoItemsForProxy() } }.getOrDefault(emptyList())
+            val proxyDir = project.proxyDir
+            val needTranscode = ArrayList<Pair<ULong, String>>()
+
+            for ((id, srcPath) in pending) {
+                val outFile = File(proxyDir, "proxy_${id}.mp4")
+                if (outFile.isFile && outFile.length() > 1024L) {
+                    val changed = runCatching { engine.command { setProxyPath(id, outFile.absolutePath) } }.getOrDefault(false)
+                    if (changed) updatedAny = true
+                } else {
+                    val should = withContext(Dispatchers.IO) { VideoProxyGenerator.shouldCreateProxy(srcPath, profile) }
+                    if (should) needTranscode += id to srcPath
+                }
+            }
+
+            if (needTranscode.isEmpty()) {
+                if (updatedAny) requestFrame(playhead, draft = false)
+                return updatedAny
+            }
+
+            if (!updateBusy) optimizingPreview = true
+            val total = needTranscode.size
+            for ((idx, item) in needTranscode.withIndex()) {
+                if (!scope.isActive) break
+                val (itemId, srcPath) = item
+                val outFile = File(proxyDir, "proxy_${itemId}.mp4")
+                if (updateBusy) {
+                    busyProgress = idx.toFloat() / total.toFloat()
+                    busy = if (total == 1) {
+                        "Adjusting video for smooth preview (0%)…"
                     } else {
-                        skippedOrFailed += itemId
+                        "Adjusting video ${idx + 1}/$total for smooth preview…"
                     }
                 }
-            } finally {
-                optimizingPreview = false
-                if (updatedAny) save()
+                val ready = withContext(proxyDispatcher) {
+                    VideoProxyGenerator.generateProxy(
+                        srcPath = srcPath,
+                        outFile = outFile,
+                        profile = profile,
+                        onProgress = { itemProgress ->
+                            if (updateBusy) {
+                                val overall = (idx + itemProgress) / total.toFloat()
+                                val pct = (itemProgress * 100f).toInt().coerceIn(0, 100)
+                                scope.launch(androidx.compose.ui.platform.AndroidUiDispatcher.Main) {
+                                    if (busy != null) {
+                                        busyProgress = overall
+                                        busy = if (total == 1) {
+                                            "Adjusting video for smooth preview ($pct%)…"
+                                        } else {
+                                            "Adjusting video ${idx + 1}/$total ($pct%)…"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        isCancelled = { !scope.isActive },
+                    )
+                }
+                if (!scope.isActive) break
+                if (ready && outFile.isFile) {
+                    val changed = runCatching { engine.command { setProxyPath(itemId, outFile.absolutePath) } }.getOrDefault(false)
+                    if (changed) updatedAny = true
+                }
             }
+            if (updatedAny && !updateBusy) {
+                refresh()
+            }
+            return updatedAny
+        } finally {
+            optimizingPreview = false
+            if (updateBusy) busyProgress = null
+            if (updatedAny) save()
+            proxyMutex.unlock()
         }
     }
 
@@ -504,6 +560,12 @@ class EditorController(
 
     // ---- adding media ----
 
+    /** Open the custom in-app audio library browser (displays only device audio files). */
+    fun openAudioLibrary() {
+        submenu = Submenu.None
+        showAudioLibrary = true
+    }
+
     /** Add pictures and videos from the phone's gallery, files, or sounds from files. */
     fun addMedia(kind: PickKind) {
         submenu = Submenu.None
@@ -513,8 +575,10 @@ class EditorController(
     /** Add picked media; [first] is a new project's starting media, which can't be undone away. */
     fun importAndAdd(uris: List<Uri>, audio: Boolean, first: Boolean = false) {
         stop()
+        proxyJob?.cancel()
         scope.launch {
-            busy = "Adding media…"
+            busy = if (audio) "Importing audio…" else "Adding media…"
+            busyProgress = null
             try {
                 val paths = withContext(Dispatchers.IO) { uris.mapNotNull { u -> runCatching { projects.importUri(project, u).absolutePath }.getOrNull() } }
                 if (paths.isEmpty()) {
@@ -525,14 +589,20 @@ class EditorController(
                         if (first) forgetHistory()
                     }
                     if (paths.size < uris.size) host.tell("Some files couldn't be added.")
-                    scope.launch(Dispatchers.IO) { boostlyte.vydra.core.RenderCaches.prewarmAudio(paths, 48_000) }
-                    if (!audio) scheduleProxies()
+                    if (!audio) {
+                        prepareProxiesBlocking(updateBusy = true)
+                    }
+                    busy = if (audio) "Preparing audio…" else "Preparing timeline…"
+                    busyProgress = null
+                    withContext(Dispatchers.IO) { boostlyte.vydra.core.RenderCaches.prewarmAudio(paths, 48_000) }
                 }
                 refresh()
+                save()
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             } finally {
                 busy = null
+                busyProgress = null
             }
         }
     }
@@ -541,18 +611,25 @@ class EditorController(
         val c = selectedClip ?: return
         host.pick(PickKind.ReplaceVisual) { uris ->
             val u = uris.firstOrNull() ?: return@pick
+            stop()
+            proxyJob?.cancel()
             scope.launch {
-                busy = "Replacing…"
+                busy = "Replacing media…"
+                busyProgress = null
                 try {
                     val path = withContext(Dispatchers.IO) { projects.importUri(project, u).absolutePath }
                     engine.command { replace(c.id, path) }
-                    scope.launch(Dispatchers.IO) { boostlyte.vydra.core.RenderCaches.prewarmAudio(listOf(path), 48_000) }
-                    scheduleProxies()
+                    prepareProxiesBlocking(updateBusy = true)
+                    busy = "Preparing preview…"
+                    busyProgress = null
+                    withContext(Dispatchers.IO) { boostlyte.vydra.core.RenderCaches.prewarmAudio(listOf(path), 48_000) }
                     refresh()
+                    save()
                 } catch (e: Exception) {
                     host.tell(e.userMessage)
                 } finally {
                     busy = null
+                    busyProgress = null
                 }
             }
         }

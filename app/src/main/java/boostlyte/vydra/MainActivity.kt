@@ -99,9 +99,43 @@ class MainActivity : ComponentActivity() {
                 PickKind.PhotosAndVideos -> pickVisual.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                 PickKind.ReplaceVisual -> pickOneVisual.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                 PickKind.ExtractAudioVideo -> pickOneVisual.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
-                PickKind.FilesVisual -> openDocuments.launch(arrayOf("image/*", "video/*"))
+                PickKind.FilesVisual -> openDocuments.launch(
+                    arrayOf(
+                        "image/*",
+                        "video/*",
+                        "video/x-matroska",
+                        "video/avi",
+                        "video/x-msvideo",
+                        "video/mp2t",
+                        "video/quicktime",
+                        "video/webm",
+                        "video/x-flv",
+                        "video/x-ms-wmv",
+                        "video/3gpp2",
+                        "application/ogg",
+                    )
+                )
                 PickKind.FolderVisual -> openDocumentTree.launch(null)
-                PickKind.FilesAudio -> openDocuments.launch(arrayOf("audio/*"))
+                PickKind.FilesAudio -> openDocuments.launch(
+                    arrayOf(
+                        "audio/*",
+                        "application/ogg",
+                        "audio/flac",
+                        "audio/x-flac",
+                        "audio/wav",
+                        "audio/x-wav",
+                        "audio/aac",
+                        "audio/mp4",
+                        "audio/x-m4a",
+                        "audio/opus",
+                        "audio/amr",
+                        "audio/amr-wb",
+                        "audio/x-ms-wma",
+                        "audio/aiff",
+                        "audio/x-aiff",
+                        "audio/ac3",
+                    )
+                )
             }
         }
     }

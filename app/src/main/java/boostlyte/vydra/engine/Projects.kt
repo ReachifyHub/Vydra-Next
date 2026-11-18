@@ -208,15 +208,19 @@ class Projects(private val context: Context) {
     fun importUri(p: ProjectEntry, uri: Uri): File {
         val resolver = context.contentResolver
         val name = displayName(resolver, uri)
-        val type = resolver.getType(uri) ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: ""
+        val ext = name.substringAfterLast('.', "").lowercase()
+        val type = resolver.getType(uri) ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: ""
         val dir = p.mediaDir.apply { mkdirs() }
-        if (type.startsWith("image/")) {
-            val bitmap = decodeStill(resolver, uri)
-            val png = bitmap.hasAlpha()
-            val out = uniqueFile(dir, safeName(name).substringBeforeLast('.') + if (png) ".png" else ".jpg")
-            out.outputStream().use { bitmap.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 92, it) }
-            bitmap.recycle()
-            return out
+        val isImage = type.startsWith("image/") || ext in boostlyte.vydra.core.MediaProber.imageExt
+        if (isImage) {
+            val decoded = runCatching { decodeStill(resolver, uri) }.getOrNull()
+            if (decoded != null) {
+                val png = decoded.hasAlpha()
+                val out = uniqueFile(dir, safeName(name).substringBeforeLast('.') + if (png) ".png" else ".jpg")
+                out.outputStream().use { decoded.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 92, it) }
+                decoded.recycle()
+                return out
+            }
         }
         val out = uniqueFile(dir, safeName(name))
         resolver.openInputStream(uri)?.use { input -> out.outputStream().use { input.copyTo(it) } }
@@ -262,10 +266,8 @@ class Projects(private val context: Context) {
     companion object {
         /** The longest side a picture is kept at. */
         const val MAX_STILL = 4096
-        private val VISUAL_EXTENSIONS = setOf(
-            "jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif",
-            "mp4", "mov", "mkv", "webm", "3gp", "m4v", "avi",
-        )
+        private val VISUAL_EXTENSIONS = boostlyte.vydra.core.MediaProber.imageExt +
+            boostlyte.vydra.core.MediaProber.videoExt
 
         fun displayName(resolver: ContentResolver, uri: Uri): String {
             val n = runCatching {

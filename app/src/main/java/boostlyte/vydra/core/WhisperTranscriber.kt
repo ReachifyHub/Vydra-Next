@@ -375,13 +375,22 @@ internal class WhisperEngine private constructor(
     }
 
     private val melInputName = encoder.inputNames.firstOrNull() ?: "mel"
+    private val encOutputNames = encoder.outputNames.toList()
+    private val encCrossKName = encOutputNames.firstOrNull { it.contains("cross_k") } ?: encOutputNames.getOrNull(0)
+    private val encCrossVName = encOutputNames.firstOrNull { it.contains("cross_v") } ?: encOutputNames.getOrNull(1)
+
     private val decInputNames = decoder.inputNames.toSet()
+    private val decOutputNames = decoder.outputNames.toList()
     private val selfKName = if ("in_n_layer_self_k_cache" in decInputNames) "in_n_layer_self_k_cache" else "n_layer_self_k_cache"
     private val selfVName = if ("in_n_layer_self_v_cache" in decInputNames) "in_n_layer_self_v_cache" else "n_layer_self_v_cache"
     private val crossKName = if ("n_layer_cross_k" in decInputNames) "n_layer_cross_k" else "cross_k"
     private val crossVName = if ("n_layer_cross_v" in decInputNames) "n_layer_cross_v" else "cross_v"
     private val tokensName = if ("tokens" in decInputNames) "tokens" else "input_ids"
     private val offsetName = if ("offset" in decInputNames) "offset" else "offset"
+
+    private val decLogitsName = decOutputNames.firstOrNull { it.contains("logit") } ?: decOutputNames.getOrNull(0)
+    private val decOutKName = decOutputNames.firstOrNull { it.contains("self_k") || it.endsWith("_k_cache") } ?: decOutputNames.getOrNull(1)
+    private val decOutVName = decOutputNames.firstOrNull { it.contains("self_v") || it.endsWith("_v_cache") } ?: decOutputNames.getOrNull(2)
 
     fun transcribeWindow(
         mono16k: FloatArray,
@@ -400,8 +409,8 @@ internal class WhisperEngine private constructor(
 
         return encoderResult.use { encOut ->
             if (isCancelled()) return@use emptyList()
-            val crossK = encOut[0] as OnnxTensor
-            val crossV = encOut[1] as OnnxTensor
+            val crossK = resolveTensor(encOut, encCrossKName, 0)
+            val crossV = resolveTensor(encOut, encCrossVName, 1)
 
             val cacheCount = config.nTextLayer * 1 * config.nTextCtx * config.nTextState
             val cacheShape = longArrayOf(
@@ -413,48 +422,28 @@ internal class WhisperEngine private constructor(
             val selfKBuf = directZeroFloatBuffer(cacheCount)
             val selfVBuf = directZeroFloatBuffer(cacheCount)
 
+            // Feed prompt tokens strictly ONE token per step so mask [1, 1] always broadcasts cleanly
+            // across cache length (offset + 1) inside ONNX attention nodes (avoids /Add_8 2-by-3 mismatch).
             var offset = 0L
-            val initialTokens: List<Int>
-            if (!config.isMultilingual) {
-                initialTokens = listOf(config.sot)
-            } else {
-                val requested = language.lowercase().trim()
-                val explicitLangToken = if (requested.isNotEmpty() && requested != "auto") {
-                    config.langToId[requested]
-                } else null
-
-                if (explicitLangToken != null) {
-                    initialTokens = listOf(config.sot, explicitLangToken, config.transcribe)
-                } else {
-                    // Auto-detect language from SOT logits on step 0
-                    val detectLogits = runDecoderStep(
-                        tokens = longArrayOf(config.sot.toLong()),
-                        offset = 0L,
-                        selfKBuf = selfKBuf,
-                        selfVBuf = selfVBuf,
-                        cacheShape = cacheShape,
-                        crossK = crossK,
-                        crossV = crossV,
-                    )
-                    offset = 1L
-                    val detectedLang = pickBestLanguageToken(detectLogits)
-                    initialTokens = listOf(detectedLang, config.transcribe)
-                }
-            }
+            val sotLogits = runSingleTokenStep(
+                token = config.sot.toLong(),
+                offset = offset,
+                selfKBuf = selfKBuf,
+                selfVBuf = selfVBuf,
+                cacheShape = cacheShape,
+                crossK = crossK,
+                crossV = crossV,
+            )
+            offset++
 
             if (isCancelled()) return@use emptyList()
 
-            val generated = mutableListOf<Int>()
-            var nextStepTokens = LongArray(initialTokens.size) { initialTokens[it].toLong() }
-            val maxDecodeSteps = min(224, config.nTextCtx - 8)
-            var lastTimestampTok = config.timestampBegin - 1
-            var isFirstGenerated = true
-            var lowEnergySilence = false
-
-            for (step in 0 until maxDecodeSteps) {
+            val remainingPrompt = buildRemainingPromptTokens(config, language, sotLogits)
+            var currentLogits = sotLogits
+            for (promptTok in remainingPrompt) {
                 if (isCancelled()) return@use emptyList()
-                val logits = runDecoderStep(
-                    tokens = nextStepTokens,
+                currentLogits = runSingleTokenStep(
+                    token = promptTok.toLong(),
                     offset = offset,
                     selfKBuf = selfKBuf,
                     selfVBuf = selfVBuf,
@@ -462,10 +451,22 @@ internal class WhisperEngine private constructor(
                     crossK = crossK,
                     crossV = crossV,
                 )
-                offset += nextStepTokens.size
+                offset++
+            }
 
-                if (step == 0 && config.noSpeech in logits.indices) {
-                    val noSpeechProb = tokenProb(logits, config.noSpeech)
+            if (isCancelled()) return@use emptyList()
+
+            val generated = mutableListOf<Int>()
+            val maxDecodeSteps = min(224, config.nTextCtx - 8)
+            var lastTimestampTok = config.timestampBegin - 1
+            var isFirstGenerated = true
+            var lowEnergySilence = false
+
+            for (step in 0 until maxDecodeSteps) {
+                if (isCancelled()) return@use emptyList()
+
+                if (step == 0 && config.noSpeech in currentLogits.indices) {
+                    val noSpeechProb = tokenProb(currentLogits, config.noSpeech)
                     if (noSpeechProb > 0.72f) {
                         lowEnergySilence = true
                         break
@@ -473,7 +474,7 @@ internal class WhisperEngine private constructor(
                 }
 
                 val nextTok = selectNextToken(
-                    logits = logits,
+                    logits = currentLogits,
                     isFirstGenerated = isFirstGenerated,
                     generated = generated,
                     lastTimestampTok = lastTimestampTok,
@@ -481,14 +482,22 @@ internal class WhisperEngine private constructor(
                 isFirstGenerated = false
 
                 if (nextTok == config.eot) break
-                if (nextTok >= config.timestampBegin) {
-                    if (nextTok > lastTimestampTok) {
-                        lastTimestampTok = nextTok
-                    }
+                if (nextTok >= config.timestampBegin && nextTok > lastTimestampTok) {
+                    lastTimestampTok = nextTok
                 }
                 generated += nextTok
-                if (hasRunawayRepetition(generated)) break
-                nextStepTokens = longArrayOf(nextTok.toLong())
+                if (hasRunawayRepetition(generated) || offset >= config.nTextCtx - 1) break
+
+                currentLogits = runSingleTokenStep(
+                    token = nextTok.toLong(),
+                    offset = offset,
+                    selfKBuf = selfKBuf,
+                    selfVBuf = selfVBuf,
+                    cacheShape = cacheShape,
+                    crossK = crossK,
+                    crossV = crossV,
+                )
+                offset++
             }
 
             if (lowEnergySilence || generated.isEmpty()) {
@@ -505,8 +514,13 @@ internal class WhisperEngine private constructor(
         }
     }
 
-    private fun runDecoderStep(
-        tokens: LongArray,
+    private fun resolveTensor(result: OrtSession.Result, name: String?, fallbackIdx: Int): OnnxTensor {
+        val byName = name?.let { result.get(it).orElse(null) as? OnnxTensor }
+        return byName ?: (result[fallbackIdx] as OnnxTensor)
+    }
+
+    private fun runSingleTokenStep(
+        token: Long,
         offset: Long,
         selfKBuf: FloatBuffer,
         selfVBuf: FloatBuffer,
@@ -516,10 +530,10 @@ internal class WhisperEngine private constructor(
     ): FloatArray {
         selfKBuf.rewind()
         selfVBuf.rewind()
-        val tokBuf = directLongBuffer(tokens)
+        val tokBuf = directLongBuffer(longArrayOf(token))
         val offBuf = directLongBuffer(longArrayOf(offset))
 
-        return OnnxTensor.createTensor(env, tokBuf, longArrayOf(1L, tokens.size.toLong())).use { tokTensor ->
+        return OnnxTensor.createTensor(env, tokBuf, longArrayOf(1L, 1L)).use { tokTensor ->
             OnnxTensor.createTensor(env, offBuf, longArrayOf(1L)).use { offTensor ->
                 OnnxTensor.createTensor(env, selfKBuf, cacheShape).use { kTensor ->
                     OnnxTensor.createTensor(env, selfVBuf, cacheShape).use { vTensor ->
@@ -532,9 +546,9 @@ internal class WhisperEngine private constructor(
                             offsetName to offTensor,
                         )
                         decoder.run(inputs).use { out ->
-                            val logitsTensor = out[0] as OnnxTensor
-                            val outKTensor = out[1] as OnnxTensor
-                            val outVTensor = out[2] as OnnxTensor
+                            val logitsTensor = resolveTensor(out, decLogitsName, 0)
+                            val outKTensor = resolveTensor(out, decOutKName, 1)
+                            val outVTensor = resolveTensor(out, decOutVName, 2)
 
                             val logitsInfo = (logitsTensor.info as TensorInfo).shape
                             val nVocab = logitsInfo.last().toInt()
@@ -564,19 +578,6 @@ internal class WhisperEngine private constructor(
         dst.rewind()
     }
 
-    private fun pickBestLanguageToken(logits: FloatArray): Int {
-        if (config.langToId.isEmpty()) return 50259
-        var bestTok = 50259
-        var bestVal = Float.NEGATIVE_INFINITY
-        for ((_, tokId) in config.langToId) {
-            if (tokId in logits.indices && logits[tokId] > bestVal) {
-                bestVal = logits[tokId]
-                bestTok = tokId
-            }
-        }
-        return bestTok
-    }
-
     private fun selectNextToken(
         logits: FloatArray,
         isFirstGenerated: Boolean,
@@ -585,6 +586,7 @@ internal class WhisperEngine private constructor(
     ): Int {
         val tsBegin = config.timestampBegin
         val nVocab = logits.size
+        if (nVocab == 0 || tsBegin >= nVocab) return config.eot
         val maxTs = min(nVocab - 1, tsBegin + 1500)
 
         // Force first generated token to be an initial timestamp (e.g. <|0.00|>)
@@ -604,13 +606,11 @@ internal class WhisperEngine private constructor(
         val penultimateWasTimestamp = generated.size >= 2 && generated[generated.size - 2] >= tsBegin
 
         // Suppress special control tokens
-        var bestTextId = config.eot
-        var bestTextLogit = logits[config.eot]
+        val safeEot = config.eot.coerceIn(0, nVocab - 1)
+        var bestTextId = safeEot
+        var bestTextLogit = logits[safeEot]
         for (id in 0 until tsBegin) {
             if (isSuppressedControl(id)) continue
-            if (lastWasTimestamp && penultimateWasTimestamp && id == config.eot) {
-                // Allowed to stop cleanly
-            }
             val v = logits[id]
             if (v > bestTextLogit) {
                 bestTextLogit = v
@@ -625,6 +625,7 @@ internal class WhisperEngine private constructor(
 
         // Best allowed non-decreasing timestamp token
         val minTsAllowed = max(tsBegin, lastTimestampTok + if (lastWasTimestamp) 0 else 1)
+        if (minTsAllowed > maxTs) return bestTextId
         var bestTsId = minTsAllowed
         var bestTsLogit = Float.NEGATIVE_INFINITY
         for (id in minTsAllowed..maxTs) {
@@ -688,6 +689,37 @@ internal class WhisperEngine private constructor(
     }
 
     companion object {
+        internal fun buildRemainingPromptTokens(
+            config: Config,
+            language: String,
+            sotLogits: FloatArray,
+        ): List<Int> {
+            if (!config.isMultilingual) {
+                return listOf(config.transcribe)
+            }
+            val requested = language.lowercase().trim()
+            val explicitLang = if (requested.isNotEmpty() && requested != "auto") {
+                config.langToId[requested]
+            } else {
+                null
+            }
+            val langToken = explicitLang ?: pickBestLanguageToken(config, sotLogits)
+            return listOf(langToken, config.transcribe)
+        }
+
+        internal fun pickBestLanguageToken(config: Config, logits: FloatArray): Int {
+            if (config.langToId.isEmpty()) return 50259
+            var bestTok = 50259
+            var bestVal = Float.NEGATIVE_INFINITY
+            for ((_, tokId) in config.langToId) {
+                if (tokId in logits.indices && logits[tokId] > bestVal) {
+                    bestVal = logits[tokId]
+                    bestTok = tokId
+                }
+            }
+            return bestTok
+        }
+
         fun open(modelId: String, dir: File): WhisperEngine {
             val prefix = if (modelId == "whisper-tiny") "tiny" else "base"
             val encFile = File(dir, "$prefix-encoder.int8.onnx")

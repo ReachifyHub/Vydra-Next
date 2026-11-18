@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.secrets)
 }
 
 android {
@@ -13,6 +14,9 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.0.1-beta"
+
+        buildConfigField("String", "SUPABASE_URL", "\"https://rqnbumhburadomrdmzhp.supabase.co\"")
+        buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"sb_publishable_TuNGrwbWqxVwv8G6t6GxdA_H89LLk8G\"")
     }
 
     buildTypes {
@@ -37,6 +41,11 @@ android {
     }
 }
 
+secrets {
+    propertiesFileName = ".env"
+    defaultPropertiesFileName = ".env.example"
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
@@ -50,4 +59,5 @@ dependencies {
     implementation(libs.androidx.exifinterface)
     implementation(libs.onnxruntime.android)
     testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }

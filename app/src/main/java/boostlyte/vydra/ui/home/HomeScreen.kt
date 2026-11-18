@@ -150,11 +150,43 @@ fun HomeScreen(vm: AppViewModel) {
 @Composable
 private fun HomeTopBar(vm: AppViewModel) {
     var menu by remember { mutableStateOf(false) }
+    val profile = vm.accountState.profile
     Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp).testTag("home_screen_top_bar"), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             Image(painterResource(R.drawable.ic_launcher_tile), contentDescription = "Vydra", modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)))
         }
         Spacer(Modifier.weight(1f))
+        if (profile != null) {
+            Box(
+                Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button) { vm.show(Screen.Settings) }
+                    .testTag("home_profile_button")
+                    .semantics { contentDescription = "User profile (${profile.effectiveName})" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Fc.Accent.copy(alpha = 0.22f))
+                        .border(1.5.dp, Fc.Accent, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(profile.initials, style = FcType.Caption, color = Fc.Title)
+                }
+            }
+        } else {
+            FcIconButton(
+                glyph = LucideIcons.User.glyph(),
+                description = "Sign in or profile",
+                onClick = { vm.show(Screen.Settings) },
+                size = 48.dp,
+                tint = Fc.Icon,
+                modifier = Modifier.testTag("home_profile_button"),
+            )
+        }
         Box {
             FcIconButton(LucideIcons.Ellipsis.glyph(), "More options", { menu = true }, size = 48.dp, modifier = Modifier.testTag("more_options"))
             DropdownMenu(menu, { menu = false }, containerColor = Fc.Panel, shape = RoundedCornerShape(12.dp)) {

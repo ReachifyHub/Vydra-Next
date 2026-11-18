@@ -2,7 +2,9 @@ package boostlyte.vydra.core
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioFormat
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -35,6 +37,73 @@ data class DecodedAudio(
     val frameCount: Int get() = samples.size / 2
 }
 
+/**
+ * Thread-safe pool of [MediaMetadataRetriever] instances that defers native `release()`
+ * until all concurrent callers holding a retriever finish.
+ */
+internal class RetrieverPool(private val maxSize: Int = 5) {
+    private class Entry(val retriever: MediaMetadataRetriever) {
+        var activeUses = 0
+        var retired = false
+    }
+
+    private val map = LinkedHashMap<String, Entry>()
+
+    fun <T> withRetriever(path: String, block: (MediaMetadataRetriever) -> T): T? {
+        val entry = synchronized(map) {
+            val existing = map[path]
+            if (existing != null) {
+                existing.activeUses++
+                existing
+            } else {
+                val created = MediaMetadataRetriever()
+                try {
+                    created.setDataSource(path)
+                } catch (_: Throwable) {
+                    runCatching { created.release() }
+                    return null
+                }
+                val e = Entry(created).apply { activeUses = 1 }
+                map[path] = e
+                if (map.size > maxSize) {
+                    val firstKey = map.keys.first()
+                    map.remove(firstKey)?.let { victim ->
+                        victim.retired = true
+                        if (victim.activeUses <= 0) runCatching { victim.retriever.release() }
+                    }
+                }
+                e
+            }
+        }
+        try {
+            return synchronized(entry.retriever) {
+                runCatching { block(entry.retriever) }.getOrNull()
+            }
+        } finally {
+            val shouldRelease = synchronized(map) {
+                entry.activeUses--
+                entry.retired && entry.activeUses <= 0
+            }
+            if (shouldRelease) {
+                runCatching { entry.retriever.release() }
+            }
+        }
+    }
+
+    fun releaseAll() {
+        val immediate = synchronized(map) {
+            val ready = ArrayList<MediaMetadataRetriever>()
+            for (e in map.values) {
+                e.retired = true
+                if (e.activeUses <= 0) ready += e.retriever
+            }
+            map.clear()
+            ready
+        }
+        immediate.forEach { runCatching { it.release() } }
+    }
+}
+
 object RenderCaches {
     private val stills = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
@@ -42,16 +111,13 @@ object RenderCaches {
     private val videoFrames = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
-    private val retrievers = LinkedHashMap<String, MediaMetadataRetriever>()
+    private val retrievers = RetrieverPool(maxSize = 5)
     private val decodedAudio = ConcurrentHashMap<String, DecodedAudio>()
 
     fun trimAll() {
         stills.evictAll()
         videoFrames.evictAll()
-        synchronized(retrievers) {
-            retrievers.values.forEach { runCatching { it.release() } }
-            retrievers.clear()
-        }
+        retrievers.releaseAll()
         if (decodedAudio.size > 16) decodedAudio.clear()
     }
 
@@ -90,18 +156,8 @@ object RenderCaches {
         val key = "$path@$quantizedUs@$bucketSide"
         videoFrames.get(key)?.let { if (!it.isRecycled) return it }
 
-        val r = synchronized(retrievers) {
-            retrievers[path] ?: MediaMetadataRetriever().also {
-                it.setDataSource(path)
-                retrievers[path] = it
-                if (retrievers.size > 6) {
-                    val firstKey = retrievers.keys.first()
-                    runCatching { retrievers.remove(firstKey)?.release() }
-                }
-            }
-        }
         val opt = if (draft) MediaMetadataRetriever.OPTION_CLOSEST_SYNC else MediaMetadataRetriever.OPTION_CLOSEST
-        val bmp = synchronized(r) {
+        val bmp = retrievers.withRetriever(path) { r ->
             val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
             val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
@@ -152,8 +208,18 @@ object RenderCaches {
 }
 
 object MediaProber {
-    private val imageExt = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif")
-    private val audioExt = setOf("wav", "mp3", "m4a", "aac", "ogg", "flac", "opus")
+    val imageExt = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif", "avif", "dng", "tif", "tiff")
+    val audioExt = setOf(
+        "wav", "mp3", "m4a", "aac", "ogg", "oga", "flac", "opus", "wma",
+        "amr", "awb", "mid", "midi", "aiff", "aif", "aifc", "alac", "ac3",
+        "eac3", "dts", "mka", "caf", "mp2", "mp1", "3ga", "weba", "spx",
+        "wv", "m4b", "m4p", "m4r", "pcm",
+    )
+    val videoExt = setOf(
+        "mp4", "mov", "mkv", "webm", "3gp", "3g2", "m4v", "avi", "ts",
+        "m2ts", "mts", "flv", "f4v", "wmv", "asf", "ogv", "mpg", "mpeg",
+        "vob", "hevc", "h264", "divx", "rmvb", "mxf",
+    )
 
     fun probe(path: String): ProbedMedia {
         val f = File(path)
@@ -174,7 +240,10 @@ object MediaProber {
         }
 
         if (ext == "wav") {
-            readWavInfo(f)?.let { return it }
+            WavParser.parseMetadata(f)?.let { meta ->
+                val ticks = (meta.durationSec * TPS).toLong().coerceAtLeast(0L)
+                return ProbedMedia(MediaKind.AUDIO, name, path, ticks, 0, 0, true)
+            }
         }
 
         var fallbackHasVideo = false
@@ -243,19 +312,6 @@ object MediaProber {
         }
         throw MobileException("The file holds no media.")
     }
-
-    private fun readWavInfo(f: File): ProbedMedia? {
-        if (f.length() < 44) return null
-        val hdr = ByteArray(44)
-        f.inputStream().use { if (it.read(hdr) < 44) return null }
-        val buf = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
-        if (hdr[0].toInt() != 'R'.code || hdr[1].toInt() != 'I'.code || hdr[8].toInt() != 'W'.code) return null
-        val byteRate = buf.getInt(28).coerceAtLeast(1)
-        val dataBytes = (f.length() - 44).coerceAtLeast(0L)
-        val secs = dataBytes.toDouble() / byteRate.toDouble()
-        val ticks = (secs * TPS).toLong().coerceAtLeast(0L)
-        return ProbedMedia(MediaKind.AUDIO, f.name, f.absolutePath, ticks, 0, 0, true)
-    }
 }
 
 private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
@@ -283,9 +339,43 @@ private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
         val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
         var srcRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else targetRate
         var srcChannels = (if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2).coerceIn(1, 8)
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(format, null, null, 0)
-        codec.start()
+        var pcmEncoding = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+            format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+        } else {
+            AudioFormat.ENCODING_PCM_16BIT
+        }
+
+        // Raw PCM container (e.g. uncompressed WAV/AIFF exposed as audio/raw): copy samples directly without MediaCodec
+        if (mime.equals(MediaFormat.MIMETYPE_AUDIO_RAW, ignoreCase = true)) {
+            val cap = (if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 65_536).coerceIn(4096, 512 * 1024)
+            val buf = ByteBuffer.allocate(cap)
+            val outChunks = ArrayList<FloatArray>()
+            var totalFloats = 0
+            while (totalFloats <= targetRate * 2 * 600) {
+                buf.clear()
+                val read = extractor.readSampleData(buf, 0)
+                if (read < 0) break
+                if (read > 0) {
+                    buf.position(0)
+                    buf.limit(read)
+                    val chunk = convertToStereoFloat(buf, read, srcChannels, pcmEncoding)
+                    outChunks.add(chunk)
+                    totalFloats += chunk.size
+                }
+                if (!extractor.advance()) break
+            }
+            if (totalFloats == 0) return null
+            val combined = FloatArray(totalFloats)
+            var pos = 0
+            for (c in outChunks) {
+                System.arraycopy(c, 0, combined, pos, c.size)
+                pos += c.size
+            }
+            val resampled = if (srcRate == targetRate || srcRate <= 0) combined else resampleStereo(combined, srcRate, targetRate)
+            return DecodedAudio(targetRate, 2, resampled)
+        }
+
+        val codec = createAudioDecoder(mime, format) ?: return null
 
         val outChunks = ArrayList<FloatArray>()
         var totalFloats = 0
@@ -294,7 +384,6 @@ private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
         var idleAfterEos = 0
         var totalIdle = 0
         val info = MediaCodec.BufferInfo()
-        var pcmEncoding = android.media.AudioFormat.ENCODING_PCM_16BIT
 
         try {
             while (!outputDone) {
@@ -316,7 +405,7 @@ private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val outFmt = codec.outputFormat
-                        if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                             pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                         }
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
@@ -367,70 +456,83 @@ private fun decodeAudioFile(path: String, targetRate: Int): DecodedAudio? {
         }
         val resampled = if (srcRate == targetRate || srcRate <= 0) combined else resampleStereo(combined, srcRate, targetRate)
         return DecodedAudio(targetRate, 2, resampled)
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
         return null
     } finally {
         runCatching { extractor.release() }
     }
 }
 
+private fun createAudioDecoder(mime: String, format: MediaFormat): MediaCodec? {
+    runCatching {
+        val c = MediaCodec.createDecoderByType(mime)
+        c.configure(format, null, null, 0)
+        c.start()
+        return c
+    }
+    val infos = runCatching { MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos }.getOrNull() ?: return null
+    for (info in infos) {
+        if (info.isEncoder) continue
+        if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
+        val configured = runCatching {
+            val c = MediaCodec.createByCodecName(info.name)
+            try {
+                c.configure(format, null, null, 0)
+                c.start()
+                c
+            } catch (t: Throwable) {
+                runCatching { c.release() }
+                throw t
+            }
+        }.getOrNull()
+        if (configured != null) return configured
+    }
+    return null
+}
+
 private fun decodeWavFile(file: File, targetRate: Int): DecodedAudio? {
     val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
-    if (bytes.size < 44) return null
-    val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-    val channels = bb.getShort(22).toInt().coerceIn(1, 2)
-    val srcRate = bb.getInt(24).coerceIn(8000, 192_000)
-    val bitsPerSample = bb.getShort(34).toInt()
-    val dataOffset = 44
-    val sampleCount = (bytes.size - dataOffset) / ((bitsPerSample / 8) * channels).coerceAtLeast(1)
-    if (sampleCount <= 0) return null
-
-    val stereo = FloatArray(sampleCount * 2)
-    var idx = dataOffset
-    for (i in 0 until sampleCount) {
-        val l: Float
-        val r: Float
-        if (bitsPerSample == 16) {
-            l = bb.getShort(idx) / 32768f
-            idx += 2
-            r = if (channels == 2) {
-                val v = bb.getShort(idx) / 32768f
-                idx += 2
-                v
-            } else l
-        } else if (bitsPerSample == 32) {
-            l = bb.getFloat(idx)
-            idx += 4
-            r = if (channels == 2) {
-                val v = bb.getFloat(idx)
-                idx += 4
-                v
-            } else l
-        } else {
-            return null
-        }
-        stereo[i * 2] = l
-        stereo[i * 2 + 1] = r
-    }
-    val resampled = if (srcRate == targetRate) stereo else resampleStereo(stereo, srcRate, targetRate)
+    val (srcRate, stereo) = WavParser.decodeToStereoFloat(bytes) ?: return null
+    val resampled = if (srcRate == targetRate || srcRate <= 0) stereo else resampleStereo(stereo, srcRate, targetRate)
     return DecodedAudio(targetRate, 2, resampled)
 }
 
 private fun convertToStereoFloat(buf: ByteBuffer, size: Int, channels: Int, encoding: Int): FloatArray {
     val le = buf.slice().order(ByteOrder.LITTLE_ENDIAN)
-    val isFloat = encoding == android.media.AudioFormat.ENCODING_PCM_FLOAT
-    val bytesPerSample = if (isFloat) 4 else 2
+    val bytesPerSample = when (encoding) {
+        AudioFormat.ENCODING_PCM_8BIT -> 1
+        AudioFormat.ENCODING_PCM_FLOAT -> 4
+        21 -> 3 // ENCODING_PCM_24BIT_PACKED (API 31+)
+        22 -> 4 // ENCODING_PCM_32BIT (API 31+)
+        else -> 2 // ENCODING_PCM_16BIT
+    }
     val frames = size / (bytesPerSample * channels).coerceAtLeast(1)
     val out = FloatArray(frames * 2)
+
+    fun readNextSample(): Float = when (encoding) {
+        AudioFormat.ENCODING_PCM_FLOAT -> le.getFloat()
+        AudioFormat.ENCODING_PCM_8BIT -> ((le.get().toInt() and 0xFF) - 128) / 128f
+        21 -> { // 24-bit little-endian signed packed
+            val b0 = le.get().toInt() and 0xFF
+            val b1 = le.get().toInt() and 0xFF
+            val b2 = le.get().toInt()
+            ((b2 shl 16) or (b1 shl 8) or b0) / 8_388_608f
+        }
+        22 -> le.getInt() / 2_147_483_648f
+        else -> le.getShort() / 32768f
+    }
+
     for (i in 0 until frames) {
-        val l = if (isFloat) le.getFloat() else le.getShort() / 32768f
+        val l = readNextSample()
         val r = if (channels >= 2) {
-            val v = if (isFloat) le.getFloat() else le.getShort() / 32768f
+            val v = readNextSample()
             for (c in 2 until channels) {
-                if (isFloat) le.getFloat() else le.getShort()
+                readNextSample()
             }
             v
-        } else l
+        } else {
+            l
+        }
         out[i * 2] = l
         out[i * 2 + 1] = r
     }

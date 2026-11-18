@@ -1,0 +1,138 @@
+package boostlyte.vydra.core
+
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MediaFormatsAndWavParserTest {
+
+    private fun intLE(v: Int): ByteArray =
+        ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+
+    private fun shortLE(v: Int): ByteArray =
+        ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array()
+
+    private fun buildFmtPayload(
+        audioFormat: Int,
+        channels: Int,
+        sampleRate: Int,
+        bitsPerSample: Int,
+    ): ByteArray {
+        val blockAlign = channels * (bitsPerSample / 8)
+        val byteRate = sampleRate * blockAlign
+        return ByteArrayOutputStream().apply {
+            write(shortLE(audioFormat))
+            write(shortLE(channels))
+            write(intLE(sampleRate))
+            write(intLE(byteRate))
+            write(shortLE(blockAlign))
+            write(shortLE(bitsPerSample))
+        }.toByteArray()
+    }
+
+    private fun buildWav(chunks: List<Pair<String, ByteArray>>): ByteArray {
+        val body = ByteArrayOutputStream()
+        body.write("WAVE".toByteArray(Charsets.US_ASCII))
+        for ((id, payload) in chunks) {
+            body.write(id.toByteArray(Charsets.US_ASCII))
+            body.write(intLE(payload.size))
+            body.write(payload)
+            if ((payload.size and 1) == 1) body.write(0) // RIFF even-byte padding
+        }
+        val bodyBytes = body.toByteArray()
+        return ByteArrayOutputStream().apply {
+            write("RIFF".toByteArray(Charsets.US_ASCII))
+            write(intLE(bodyBytes.size))
+            write(bodyBytes)
+        }.toByteArray()
+    }
+
+    @Test
+    fun parsesStandard44BytePcm16Wav() {
+        val pcm = ByteArrayOutputStream().apply {
+            write(shortLE(16384))
+            write(shortLE(-16384))
+        }.toByteArray()
+        val wav = buildWav(
+            listOf(
+                "fmt " to buildFmtPayload(audioFormat = 1, channels = 2, sampleRate = 48_000, bitsPerSample = 16),
+                "data" to pcm,
+            ),
+        )
+        val decoded = WavParser.decodeToStereoFloat(wav)
+        assertNotNull(decoded)
+        val (rate, samples) = decoded!!
+        assertEquals(48_000, rate)
+        assertEquals(2, samples.size)
+        assertEquals(0.5f, samples[0], 1e-4f)
+        assertEquals(-0.5f, samples[1], 1e-4f)
+    }
+
+    @Test
+    fun parsesNonStandardChunksAndOddPaddingBeforeData() {
+        val pcm = ByteArrayOutputStream().apply {
+            write(shortLE(8192))
+        }.toByteArray()
+        val wav = buildWav(
+            listOf(
+                "JUNK" to byteArrayOf(1, 2, 3), // odd length triggers pad byte
+                "fmt " to buildFmtPayload(audioFormat = 1, channels = 1, sampleRate = 44_100, bitsPerSample = 16),
+                "LIST" to "INFOhello".toByteArray(Charsets.US_ASCII), // odd length too
+                "fact" to intLE(1),
+                "data" to pcm,
+            ),
+        )
+        val decoded = WavParser.decodeToStereoFloat(wav)
+        assertNotNull(decoded)
+        val (rate, samples) = decoded!!
+        assertEquals(44_100, rate)
+        assertEquals(2, samples.size)
+        assertEquals(0.25f, samples[0], 1e-4f)
+        assertEquals(0.25f, samples[1], 1e-4f)
+    }
+
+    @Test
+    fun parses24BitAndFloat32Wav() {
+        // 24-bit signed little-endian: 0x400000 = 4194304 = 0.5 * 8388608
+        val pcm24 = byteArrayOf(0x00, 0x00, 0x40)
+        val wav24 = buildWav(
+            listOf(
+                "fmt " to buildFmtPayload(audioFormat = 1, channels = 1, sampleRate = 16_000, bitsPerSample = 24),
+                "data" to pcm24,
+            ),
+        )
+        val dec24 = WavParser.decodeToStereoFloat(wav24)
+        assertNotNull(dec24)
+        assertEquals(16_000, dec24!!.first)
+        assertEquals(0.5f, dec24.second[0], 1e-4f)
+
+        // 32-bit IEEE float (audioFormat = 3)
+        val floatPayload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(-0.75f).array()
+        val wavFloat = buildWav(
+            listOf(
+                "fmt " to buildFmtPayload(audioFormat = 3, channels = 1, sampleRate = 48_000, bitsPerSample = 32),
+                "data" to floatPayload,
+            ),
+        )
+        val decFloat = WavParser.decodeToStereoFloat(wavFloat)
+        assertNotNull(decFloat)
+        assertEquals(48_000, decFloat!!.first)
+        assertEquals(-0.75f, decFloat.second[0], 1e-5f)
+    }
+
+    @Test
+    fun mediaProberCoversBroadAudioAndVideoExtensions() {
+        val expectedAudio = listOf("mp3", "m4a", "aac", "wav", "ogg", "flac", "opus", "wma", "amr", "aiff", "mka", "3ga", "pcm")
+        for (ext in expectedAudio) {
+            assertTrue("Expected audio ext '$ext' supported", ext in MediaProber.audioExt)
+        }
+        val expectedVideo = listOf("mp4", "mov", "mkv", "webm", "3gp", "m4v", "avi", "ts", "mts", "m2ts", "flv", "wmv", "mpg", "mpeg", "ogv")
+        for (ext in expectedVideo) {
+            assertTrue("Expected video ext '$ext' supported", ext in MediaProber.videoExt)
+        }
+    }
+}

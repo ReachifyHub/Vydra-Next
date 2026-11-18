@@ -115,6 +115,7 @@ private fun addTools(ed: EditorController) = listOf(
 )
 
 private fun addAudioTools(ed: EditorController) = listOf(
+    Tool("editor_tool_audio_files", "Audio", LucideIcons.Music.glyph()) { ed.openAudioLibrary() },
     Tool("editor_tool_voiceover", "Voiceover", LucideIcons.Mic.glyph()) { ed.submenu = Submenu.None; ed.panel = Panel.Voiceover },
     Tool("editor_tool_text_to_speech", "Text to speech", LucideIcons.Speech.glyph()) { ed.submenu = Submenu.None; ed.panel = Panel.Speech(null) },
     Tool("editor_tool_extract_audio_file", "Extract audio", LucideIcons.AudioLines.glyph()) { ed.extractAudioFromFile() },
@@ -123,7 +124,6 @@ private fun addAudioTools(ed: EditorController) = listOf(
 private fun filesTools(ed: EditorController) = listOf(
     Tool("editor_tool_files_visual", "Images and videos", LucideIcons.Images.glyph()) { ed.addMedia(PickKind.FilesVisual) },
     Tool("editor_tool_files_folder", "Import folder", LucideIcons.FolderOpen.glyph()) { ed.addMedia(PickKind.FolderVisual) },
-    Tool("editor_tool_files_audio", "Audio", LucideIcons.Music.glyph()) { ed.addMedia(PickKind.FilesAudio) },
 )
 
 /** Whether the playhead is far enough inside [c] to split it (two frames from each end). */

@@ -155,4 +155,45 @@ class WhisperFeatureAndModelsTest {
         // First split should pick the quiet pause around 25s
         assertTrue(windows[0].second in (248L * 1600L)..(256L * 1600L))
     }
+
+    @Test
+    fun promptTokenSequenceSupportsAutoDetectExplicitAndMonolingual() {
+        val langMap = mapOf("en" to 50259, "es" to 50262, "fr" to 50265)
+        val multiCfg = WhisperEngine.Config(
+            nMels = 80,
+            nAudioCtx = 1500,
+            nTextLayer = 4,
+            nTextCtx = 448,
+            nTextState = 384,
+            sot = 50258,
+            eot = 50257,
+            translate = 50358,
+            transcribe = 50359,
+            noTimestamps = 50363,
+            noSpeech = 50362,
+            isMultilingual = true,
+            langToId = langMap,
+            sotSequence = listOf(50258, 50259, 50359),
+        )
+        val sotLogits = FloatArray(51000) { -10f }.apply {
+            this[50265] = 8.5f // strong French signal
+            this[50259] = 2.0f
+        }
+        // Auto-detect selects French then transcribe
+        assertEquals(
+            listOf(50265, 50359),
+            WhisperEngine.buildRemainingPromptTokens(multiCfg, "auto", sotLogits),
+        )
+        // Explicit Spanish overrides logits
+        assertEquals(
+            listOf(50262, 50359),
+            WhisperEngine.buildRemainingPromptTokens(multiCfg, "es", sotLogits),
+        )
+        // Monolingual model only sends transcribe after SOT
+        val monoCfg = multiCfg.copy(isMultilingual = false)
+        assertEquals(
+            listOf(50359),
+            WhisperEngine.buildRemainingPromptTokens(monoCfg, "auto", sotLogits),
+        )
+    }
 }

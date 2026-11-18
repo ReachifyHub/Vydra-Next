@@ -33,7 +33,7 @@ class MediaCache(private val engine: Engine, private val scope: CoroutineScope) 
     }
     private val pending = ConcurrentHashMap.newKeySet<String>()
     private val failed = ConcurrentHashMap.newKeySet<String>()
-    private val retrievers = LinkedHashMap<String, MediaMetadataRetriever>()
+    private val retrievers = boostlyte.vydra.core.RetrieverPool(maxSize = 5)
 
     /** Waveforms by "item:path", as peaks per [WAVE_RATE] of a second of media. */
     private val waves = ConcurrentHashMap<String, FloatArray>()
@@ -66,15 +66,8 @@ class MediaCache(private val engine: Engine, private val scope: CoroutineScope) 
             while (o.outHeight / (sample * 2) >= height) sample *= 2
             return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
         }
-        val r = synchronized(retrievers) {
-            retrievers[path] ?: MediaMetadataRetriever().also {
-                it.setDataSource(path)
-                retrievers[path] = it
-                if (retrievers.size > 6) retrievers.remove(retrievers.keys.first())?.release()
-            }
-        }
         val us = (t * 1_000_000).toLong()
-        val raw = synchronized(r) {
+        return retrievers.withRetriever(path) { r ->
             val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
             val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
@@ -84,7 +77,8 @@ class MediaCache(private val engine: Engine, private val scope: CoroutineScope) 
                 val tw = (dw * k).toInt().coerceAtLeast(1)
                 val th = height.coerceAtLeast(1)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                    r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, tw, th)
+                    runCatching { r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, tw, th) }.getOrNull()
+                        ?: r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 } else {
                     r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { full ->
                         Bitmap.createScaledBitmap(full, tw, th, true).also { if (it !== full) full.recycle() }
@@ -94,7 +88,6 @@ class MediaCache(private val engine: Engine, private val scope: CoroutineScope) 
                 r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             }
         }
-        return raw
     }
 
     /** An engine-drawn still of project item [item] (blanks, media the phone can't decode). */
@@ -128,10 +121,7 @@ class MediaCache(private val engine: Engine, private val scope: CoroutineScope) 
     }
 
     fun release() {
-        synchronized(retrievers) {
-            retrievers.values.forEach { runCatching { it.release() } }
-            retrievers.clear()
-        }
+        retrievers.releaseAll()
         frames.evictAll()
     }
 
