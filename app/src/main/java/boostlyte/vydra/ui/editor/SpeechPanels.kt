@@ -51,15 +51,10 @@ import boostlyte.vydra.cloud.VoiceCatalogResult
 import boostlyte.vydra.cloud.VoicePreviewResult
 import boostlyte.vydra.core.CaptionLook
 import boostlyte.vydra.core.CaptionPosition
-import boostlyte.vydra.core.ModelPackage
 import boostlyte.vydra.core.SpeechSettings
 import boostlyte.vydra.core.WavParser
-import boostlyte.vydra.core.speechModels
-import boostlyte.vydra.engine.ModelDownloads
-import boostlyte.vydra.engine.megabytes
 import boostlyte.vydra.ui.DialogButton
 import boostlyte.vydra.ui.Fc
-import boostlyte.vydra.ui.FcDialog
 import boostlyte.vydra.ui.FcSize
 import boostlyte.vydra.ui.FcSlider
 import boostlyte.vydra.ui.FcType
@@ -73,9 +68,7 @@ import boostlyte.vydra.ui.ToolPanel
 import boostlyte.vydra.ui.glyph
 import java.io.File
 import kotlin.math.roundToInt
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** Languages captions can be made in (Whisper knows many more; these are the common ones). */
 private val LANGUAGES = listOf(
@@ -84,46 +77,31 @@ private val LANGUAGES = listOf(
     "ar" to "Arabic", "hi" to "Hindi", "ja" to "Japanese", "ko" to "Korean", "zh" to "Chinese",
 )
 
-/** The speech models by what they are good at. */
-private fun modelLabel(id: String) = when (id) {
-    "whisper-base" -> "Faster"
-    "whisper-small" -> "More accurate"
-    else -> "Legacy"
-}
+private val CAPTION_MODELS = listOf(
+    "whisper-base" to "Faster",
+    "whisper-small" to "More accurate",
+)
 
 private fun prefs(ctx: Context) = ctx.getSharedPreferences("speech", Context.MODE_PRIVATE)
 
 private fun defaultSpeechModel(ctx: Context): String {
-    val p = prefs(ctx)
-    when (val saved = p.getString("model", null)) {
-        "whisper-base", "whisper-small" -> return saved
-        "whisper-tiny" -> return "whisper-base"
-    }
-    val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
-    val memInfo = android.app.ActivityManager.MemoryInfo()
-    am?.getMemoryInfo(memInfo)
-    val lowRam = am?.isLowRamDevice == true || (memInfo.totalMem in 1L until 4_000_000_000L)
-    return if (lowRam) "whisper-base" else "whisper-small"
+    val saved = prefs(ctx).getString("model", null)
+    return if (saved == "whisper-base" || saved == "whisper-small") saved else "whisper-small"
 }
 
-/** Captions: made on the phone from what is said, then their size, place and box. */
+/** Captions: generated online from the timeline voiceover via WhisperX, then styled. */
 @Composable
 fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
-    var models by remember { mutableStateOf<List<ModelPackage>>(emptyList()) }
     var model by remember { mutableStateOf(defaultSpeechModel(ctx)) }
     var language by remember { mutableStateOf(prefs(ctx).getString("language", "auto") ?: "auto") }
-    var asking by remember { mutableStateOf<ModelPackage?>(null) }
-    val download = ModelDownloads.state
-    LaunchedEffect(download == null) { models = withContext(Dispatchers.IO) { speechModels() } }
     val running = ed.captionProgress
     val has = ed.timeline?.captions?.isNotEmpty() == true
     var look by remember { mutableStateOf<CaptionLook?>(null) }
     LaunchedEffect(ed.timeline?.revision, has) { look = if (has) ed.captionLook() else null }
     fun go() {
         prefs(ctx).edit().putString("model", model).putString("language", language).apply()
-        val m = models.firstOrNull { it.id == model } ?: return
-        if (m.installed) ed.makeCaptions(model, language) else asking = m
+        ed.makeCaptions(model, language)
     }
     ToolPanel(
         "Captions", close, modifier, tag = "captions_panel",
@@ -131,29 +109,26 @@ fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = 
     ) {
         val pad = Modifier.padding(horizontal = FcSize.PanelPadding)
         Column(Modifier.fillMaxWidth()) {
-            when {
-                running != null -> Column(pad) { ProgressBlock(running.stage, running.progress.toFloat(), "Stop", tag = "captions_stop_button") { ed.cancelCaptions() } }
-                download != null && models.any { it.id == download.id } -> Column(pad) { DownloadBlock(download) }
-                else -> {
-                    Text("Spoken language", style = FcType.Label, color = Fc.Secondary, modifier = pad)
-                    Spacer(Modifier.height(8.dp))
-                    ChipRow {
-                        for ((id, name) in LANGUAGES) SelectChip(name, language == id, { language = id }, tag = "captions_language_$id")
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    Text("Speech model", style = FcType.Label, color = Fc.Secondary, modifier = pad)
-                    Spacer(Modifier.height(8.dp))
-                    ChipRow {
-                        for (m in models) {
-                            val label = modelLabel(m.id) + if (m.installed) "" else " · " + megabytes(m.missing.toLong())
-                            SelectChip(label, model == m.id, { model = m.id }, tag = "captions_model_${m.id}")
-                        }
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    PrimaryButton(if (has) "Make captions again" else "Make captions", { go() }, modifier = pad, enabled = models.isNotEmpty(), tag = "captions_make_button")
-                    Spacer(Modifier.height(8.dp))
-                    Text("Captions are made on this phone. The sound never leaves it.", style = FcType.BodySmall, color = Fc.Detail, modifier = pad)
+            if (running != null) {
+                Column(pad) { ProgressBlock(running.stage, running.progress.toFloat(), "Stop", tag = "captions_stop_button") { ed.cancelCaptions() } }
+            } else {
+                Text("Spoken language", style = FcType.Label, color = Fc.Secondary, modifier = pad)
+                Spacer(Modifier.height(8.dp))
+                ChipRow {
+                    for ((id, name) in LANGUAGES) SelectChip(name, language == id, { language = id }, tag = "captions_language_$id")
                 }
+                Spacer(Modifier.height(16.dp))
+                Text("Speech model", style = FcType.Label, color = Fc.Secondary, modifier = pad)
+                Spacer(Modifier.height(8.dp))
+                ChipRow {
+                    for ((id, label) in CAPTION_MODELS) {
+                        SelectChip(label, model == id, { model = id }, tag = "captions_model_$id")
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                PrimaryButton(if (has) "Make captions again" else "Make captions", { go() }, modifier = pad, tag = "captions_make_button")
+                Spacer(Modifier.height(8.dp))
+                Text("Generated online with word-level timestamps at no credit cost.", style = FcType.BodySmall, color = Fc.Detail, modifier = pad)
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -191,18 +166,6 @@ fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = 
             Spacer(Modifier.height(12.dp))
         }
     }
-    asking?.let { m ->
-        DownloadDialog(
-            title = "Download the speech model?",
-            text = "Captions are made by a speech model on the phone (OpenAI's Whisper, MIT licence). It's ${megabytes(m.missing.toLong())}, downloaded once from Hugging Face, then works offline.",
-            onDismiss = { asking = null },
-            onConfirm = {
-                asking = null
-                val (mid, lang) = model to language
-                ModelDownloads.start(m) { android.os.Handler(android.os.Looper.getMainLooper()).post { ed.makeCaptions(mid, lang) } }
-            },
-        )
-    }
 }
 
 /** A row of chips that scrolls sideways under the panel's edges rather than stopping at its padding. */
@@ -229,24 +192,6 @@ private fun ProgressBlock(stage: String, fraction: Float, button: String, tag: S
     Spacer(Modifier.height(16.dp))
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Box(Modifier.testTag(tag)) { DialogButton(button, onClick, filled = false) }
-    }
-}
-
-@Composable
-private fun DownloadBlock(d: ModelDownloads.State) {
-    if (d.error != null) {
-        Text(d.error, style = FcType.Body, color = Fc.Body)
-        Spacer(Modifier.height(16.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { DialogButton("OK", { ModelDownloads.dismiss() }, filled = true) }
-    } else {
-        ProgressBlock("Downloading ${d.name}… ${megabytes(d.done)} of ${megabytes(d.total)}", d.fraction, "Cancel", tag = "model_download_cancel_button") { ModelDownloads.cancel() }
-    }
-}
-
-@Composable
-private fun DownloadDialog(title: String, text: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
-    FcDialog(title, "Download", onConfirm, onDismiss) {
-        Text(text, style = FcType.Body, color = Fc.Body)
     }
 }
 

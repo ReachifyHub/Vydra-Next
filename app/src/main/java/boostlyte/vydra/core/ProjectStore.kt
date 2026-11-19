@@ -53,6 +53,7 @@ data class ClipRecord(
     var rotation: Double = 0.0,
     var frameHold: Long? = null,
     var audioClipId: Long? = null,
+    var motion: String = "",
 ) {
     val end: Long get() = start + duration
 
@@ -109,12 +110,18 @@ data class CaptionTrackRecord(
     val id: Long,
     var look: CaptionLook = CaptionLook(1.0, CaptionPosition.BOTTOM, false),
     val captions: MutableList<CaptionRecord> = mutableListOf(),
+    var transcript: TranscriptData? = null,
 ) {
     fun sort() { captions.sortBy { it.start } }
     fun copyDeep(): CaptionTrackRecord = CaptionTrackRecord(
         id = id,
         look = look.copy(),
         captions = captions.map { it.copyDeep() }.toMutableList(),
+        transcript = transcript?.copy(
+            segments = transcript!!.segments.map { seg ->
+                seg.copy(words = seg.words.toList())
+            },
+        ),
     )
 }
 
@@ -307,6 +314,8 @@ class ProjectStore {
         val caps = s.captionTrack?.captions.orEmpty().map { c ->
             CaptionInfo(id = c.id.toULong(), start = c.start, duration = c.duration, text = c.text)
         }
+        val transcript = s.captionTrack?.transcript
+        val wordCount = transcript?.allWords()?.size ?: 0
         return TimelineInfo(
             revision = revision.toULong(),
             width = s.width.toUInt(),
@@ -320,6 +329,9 @@ class ProjectStore {
             selected = s.selectedClip?.toULong(),
             selectedTransition = s.selectedTransition?.toULong(),
             captions = caps,
+            hasTranscriptTimestamps = caps.isNotEmpty() && wordCount > 0,
+            transcriptWordCount = wordCount,
+            transcriptLanguage = transcript?.language.orEmpty(),
         )
     }
 
@@ -504,9 +516,77 @@ class ProjectStore {
                     )
                 }
                 jct.put("captions", jcaps)
+                ct.transcript?.let { tr -> jct.put("transcript", serializeTranscript(tr)) }
                 j.put("captionTrack", jct)
             }
             return j
+        }
+
+        private fun serializeTranscript(tr: TranscriptData): JSONObject {
+            val jtr = JSONObject()
+                .put("language", tr.language)
+                .put("fullTranscript", tr.fullTranscript)
+                .put("audioDurationSeconds", tr.audioDurationSeconds)
+                .put("projectId", tr.projectId)
+                .put("audioAssetId", tr.audioAssetId)
+            if (tr.captionRecordId != null) jtr.put("captionRecordId", tr.captionRecordId)
+            val segArr = JSONArray()
+            for (seg in tr.segments) {
+                val jseg = JSONObject()
+                    .put("startSec", seg.startSec)
+                    .put("endSec", seg.endSec)
+                    .put("text", seg.text)
+                val wArr = JSONArray()
+                for (w in seg.words) {
+                    wArr.put(
+                        JSONObject()
+                            .put("word", w.word)
+                            .put("startSec", w.startSec)
+                            .put("endSec", w.endSec),
+                    )
+                }
+                jseg.put("words", wArr)
+                segArr.put(jseg)
+            }
+            jtr.put("segments", segArr)
+            return jtr
+        }
+
+        private fun deserializeTranscript(jtr: JSONObject): TranscriptData {
+            val segs = mutableListOf<TranscriptSegment>()
+            val segArr = jtr.optJSONArray("segments") ?: JSONArray()
+            for (i in 0 until segArr.length()) {
+                val js = segArr.optJSONObject(i) ?: continue
+                val words = mutableListOf<TranscriptWord>()
+                val wArr = js.optJSONArray("words") ?: JSONArray()
+                for (k in 0 until wArr.length()) {
+                    val jw = wArr.optJSONObject(k) ?: continue
+                    val word = jw.optString("word", "").trim()
+                    if (word.isEmpty()) continue
+                    val start = jw.optDouble("startSec", 0.0)
+                    val end = jw.optDouble("endSec", start)
+                    words += TranscriptWord(word = word, startSec = start, endSec = max(start, end))
+                }
+                val startSec = js.optDouble("startSec", words.firstOrNull()?.startSec ?: 0.0)
+                val endSec = js.optDouble("endSec", words.lastOrNull()?.endSec ?: startSec)
+                segs += TranscriptSegment(
+                    startSec = startSec,
+                    endSec = max(startSec, endSec),
+                    text = js.optString("text", ""),
+                    words = words,
+                )
+            }
+            return TranscriptData(
+                language = jtr.optString("language", "en"),
+                fullTranscript = jtr.optString("fullTranscript", ""),
+                audioDurationSeconds = jtr.optDouble("audioDurationSeconds", 0.0),
+                projectId = jtr.optString("projectId", ""),
+                audioAssetId = jtr.optString("audioAssetId", ""),
+                captionRecordId = if (jtr.has("captionRecordId") && !jtr.isNull("captionRecordId")) {
+                    jtr.optString("captionRecordId", "").takeIf { it.isNotBlank() }
+                } else null,
+                segments = segs,
+            )
         }
 
         private fun serializeClip(c: ClipRecord): JSONObject {
@@ -537,6 +617,7 @@ class ProjectStore {
             if (c.posY != null) j.put("posY", c.posY)
             if (c.frameHold != null) j.put("frameHold", c.frameHold)
             if (c.audioClipId != null) j.put("audioClipId", c.audioClipId)
+            if (c.motion.isNotEmpty()) j.put("motion", c.motion)
             c.textStyle?.let { st ->
                 val jst = JSONObject()
                     .put("font", st.font)
@@ -646,7 +727,8 @@ class ProjectStore {
                         )
                     )
                 }
-                s.captionTrack = CaptionTrackRecord(jct.getLong("id"), look, caps)
+                val trData = jct.optJSONObject("transcript")?.let(::deserializeTranscript)
+                s.captionTrack = CaptionTrackRecord(jct.getLong("id"), look, caps, trData)
             }
             return s
         }
@@ -693,6 +775,7 @@ class ProjectStore {
                 rotation = j.optDouble("rotation", 0.0),
                 frameHold = if (j.has("frameHold")) j.optLong("frameHold") else null,
                 audioClipId = if (j.has("audioClipId")) j.optLong("audioClipId") else null,
+                motion = j.optString("motion", ""),
             )
         }
     }

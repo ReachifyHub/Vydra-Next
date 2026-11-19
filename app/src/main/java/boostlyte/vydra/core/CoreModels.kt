@@ -158,6 +158,55 @@ data class CaptionInfo(
     val text: String,
 )
 
+data class TranscriptWord(
+    val word: String,
+    val startSec: Double,
+    val endSec: Double,
+)
+
+data class TranscriptSegment(
+    val startSec: Double,
+    val endSec: Double,
+    val text: String,
+    val words: List<TranscriptWord> = emptyList(),
+)
+
+data class TranscriptData(
+    val language: String = "en",
+    val fullTranscript: String = "",
+    val audioDurationSeconds: Double = 0.0,
+    val projectId: String = "",
+    val audioAssetId: String = "",
+    val captionRecordId: String? = null,
+    val segments: List<TranscriptSegment> = emptyList(),
+) {
+    fun allWords(): List<TranscriptWord> {
+        val out = ArrayList<TranscriptWord>()
+        for (seg in segments) {
+            if (seg.words.isNotEmpty()) {
+                out.addAll(seg.words)
+            } else {
+                val rawWords = seg.text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                if (rawWords.isNotEmpty()) {
+                    val span = (seg.endSec - seg.startSec).coerceAtLeast(0.05)
+                    val totalChars = rawWords.sumOf { it.length }.coerceAtLeast(1)
+                    var cur = seg.startSec
+                    for ((idx, w) in rawWords.withIndex()) {
+                        val end = if (idx == rawWords.lastIndex) {
+                            seg.startSec + span
+                        } else {
+                            cur + span * (w.length.toDouble() / totalChars.toDouble())
+                        }
+                        out.add(TranscriptWord(w, cur, end.coerceAtLeast(cur + 0.01)))
+                        cur = end
+                    }
+                }
+            }
+        }
+        return out
+    }
+}
+
 data class TimelineInfo(
     val revision: ULong,
     val width: UInt,
@@ -171,6 +220,9 @@ data class TimelineInfo(
     val selected: ULong?,
     val selectedTransition: ULong?,
     val captions: List<CaptionInfo>,
+    val hasTranscriptTimestamps: Boolean = false,
+    val transcriptWordCount: Int = 0,
+    val transcriptLanguage: String = "",
 )
 
 data class ExportSettings(

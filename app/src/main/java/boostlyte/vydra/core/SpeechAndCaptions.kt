@@ -4,10 +4,6 @@ import android.content.Context
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.max
 import kotlin.math.min
 
 object SpeechRuntime {
@@ -112,14 +108,6 @@ fun speechModels(): List<ModelPackage> {
 }
 
 object SpeechAndCaptions {
-    private val nextJobId = AtomicLong(1L)
-    private val captionJobs = ConcurrentHashMap<Long, CaptionJob>()
-
-    private data class CaptionJob(
-        @Volatile var status: CaptionStatus,
-        val cancelled: AtomicBoolean = AtomicBoolean(false),
-    )
-
     fun addSpeechFile(store: ProjectStore, filePath: String, settings: SpeechSettings): Long {
         val text = settings.text.trim()
         if (text.isEmpty()) throw MobileException("Type some text first.")
@@ -187,316 +175,208 @@ object SpeechAndCaptions {
         return loc.clip.id
     }
 
-    fun startCaptions(
+    data class PreparedCaptionAudio(
+        val durationSeconds: Double,
+        val audioAssetId: String,
+    )
+
+    fun prepareTimelineAudioForCaptions(
         store: ProjectStore,
-        model: String,
-        language: String,
-        onCommit: (List<CaptionRecord>) -> Unit,
-    ): Long {
-        val pkg = speechModels().firstOrNull { it.id == model }
-            ?: throw MobileException("Unknown speech model: $model")
-        if (!pkg.installed) {
-            throw MobileException("Download ${pkg.name} first.")
-        }
-
-        val jobId = nextJobId.getAndIncrement()
-        val job = CaptionJob(CaptionStatus(0.04, "Loading ${pkg.name}…", false, null, 0u))
-        captionJobs[jobId] = job
-
+        projectId: String,
+        outWavFile: File,
+    ): PreparedCaptionAudio {
         val snapCopy = store.snapshot.copyDeep()
-        val rate = snapCopy.sampleRate.coerceIn(8000, 48_000)
-
-        Thread({
-            var whisper: WhisperEngine? = null
-            try {
-                val results = mutableListOf<CaptionRecord>()
-                var alloc = snapCopy.nextId + 1000L
-
-                // 1. Exact captions from any synthesized speech clips on the timeline
-                val speechSpans = mutableListOf<Pair<Long, Long>>()
-                for (lane in snapCopy.audioLanes) {
-                    for (c in lane.clips) {
-                        if (c.muted) continue
-                        val sp = snapCopy.items[c.itemId]?.speech ?: continue
-                        val chunks = splitSentences(sp.text)
-                        if (chunks.isEmpty()) continue
-                        val totalChars = chunks.sumOf { it.length }.coerceAtLeast(1)
-                        var cursor = c.start
-                        for (line in chunks) {
-                            val d = (c.duration.toDouble() * line.length / totalChars).toLong().coerceAtLeast(TPS / 4)
-                            val end = min(c.end, cursor + d)
-                            if (end > cursor) {
-                                results += CaptionRecord(alloc++, cursor, end - cursor, line)
-                            }
-                            cursor = end
-                        }
-                        speechSpans += c.start to c.end
-                    }
-                }
-
-                if (job.cancelled.get()) {
-                    job.status = CaptionStatus(1.0, "Cancelled", true, "cancelled", 0u)
-                    return@Thread
-                }
-
-                val totalDur = snapCopy.duration()
-                val hasExternalAudio = totalDur > 0L && hasNonSpeechAudio(snapCopy)
-                if (totalDur > 0L && hasExternalAudio) {
-                    job.status = CaptionStatus(0.08, "Listening to timeline audio…", false, null, results.size.toUInt())
-                    val renderer = Renderer(snapCopy, 0L)
-                    val ticksPerSample = (TPS / rate).coerceAtLeast(1L)
-                    val totalSamples = (totalDur / ticksPerSample).coerceAtLeast(1L)
-                    val bucketSamples = rate / 10 // 100 ms buckets for pause-aware windowing
-                    val bucketRms = ArrayList<Float>((totalSamples / bucketSamples).toInt() + 2)
-
-                    var pos = 0L
-                    while (pos < totalSamples) {
-                        if (job.cancelled.get()) {
-                            job.status = CaptionStatus(1.0, "Cancelled", true, "cancelled", 0u)
-                            return@Thread
-                        }
-                        val n = min(bucketSamples.toLong(), totalSamples - pos).toInt()
-                        val bytes = renderer.mix(pos, n.toUInt())
-                        val fb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-                        var sumSq = 0.0
-                        var count = 0
-                        while (fb.hasRemaining()) {
-                            val l = fb.get()
-                            val r = if (fb.hasRemaining()) fb.get() else l
-                            val m = 0.5f * (l + r)
-                            sumSq += m * m
-                            count++
-                        }
-                        val rms = if (count > 0) kotlin.math.sqrt(sumSq / count).toFloat() else 0f
-                        val bucketStartTick = pos * ticksPerSample
-                        val coveredByTts = speechSpans.any { bucketStartTick >= it.first && bucketStartTick < it.second }
-                        bucketRms += if (coveredByTts) 0f else rms
-                        pos += n
-                        val frac = 0.08 + 0.14 * (pos.toDouble() / totalSamples.toDouble())
-                        job.status = CaptionStatus(frac.coerceIn(0.08, 0.22), "Scanning audio…", false, null, results.size.toUInt())
-                    }
-
-                    // Group voiced audio into <=28s Whisper windows preferring quiet gaps between phrases
-                    val windows = buildVoicedWindows(bucketRms, rate, bucketSamples, totalSamples)
-                    if (windows.isNotEmpty()) {
-                        job.status = CaptionStatus(0.24, "Starting ${pkg.name}…", false, null, results.size.toUInt())
-                        whisper = WhisperEngine.open(pkg.id, File(pkg.dir))
-                        for ((wIdx, win) in windows.withIndex()) {
-                            if (job.cancelled.get()) {
-                                job.status = CaptionStatus(1.0, "Cancelled", true, "cancelled", 0u)
-                                return@Thread
-                            }
-                            val stage = if (windows.size == 1) {
-                                "Transcribing speech…"
-                            } else {
-                                "Transcribing speech (${wIdx + 1}/${windows.size})…"
-                            }
-                            val frac = 0.25 + 0.72 * (wIdx.toDouble() / windows.size.toDouble())
-                            job.status = CaptionStatus(frac.coerceIn(0.25, 0.97), stage, false, null, results.size.toUInt())
-
-                            var subStart = win.first
-                            var passes = 0
-                            var emptyHops = 0
-                            while (subStart < win.second - rate / 4 && passes < 24) {
-                                if (job.cancelled.get()) {
-                                    job.status = CaptionStatus(1.0, "Cancelled", true, "cancelled", 0u)
-                                    return@Thread
-                                }
-                                passes++
-                                val subEnd = min(win.second, subStart + 28L * rate)
-                                val stereo = mixRangeStereo(renderer, subStart, subEnd - subStart, rate)
-                                val frames = stereo.size / 2
-                                if (frames <= 0) break
-                                val mono16k = WhisperFeatureExtractor.stereoToMono16k(stereo, frames, rate)
-
-                                val segments = whisper.transcribeWindow(
-                                    mono16k = mono16k,
-                                    language = language,
-                                    isCancelled = { job.cancelled.get() },
-                                )
-                                val subStartSec = subStart.toDouble() / rate.toDouble()
-                                if (segments.isEmpty()) {
-                                    // If a long voiced block returned empty early, hop past the quiet lead-in once or twice.
-                                    if (emptyHops < 3 && win.second - subStart > 4L * rate) {
-                                        val nextVoiced = nextVoicedSample(bucketRms, bucketSamples, subStart + 2L * rate, win.second, 0.003f)
-                                        if (nextVoiced != null && nextVoiced > subStart) {
-                                            emptyHops++
-                                            subStart = nextVoiced
-                                            continue
-                                        }
-                                    }
-                                    break
-                                }
-
-                                var lastSegEndSec = 0.0
-                                for (seg in segments) {
-                                    if (seg.endSec > lastSegEndSec) lastSegEndSec = seg.endSec
-                                    val lines = splitSentences(seg.text)
-                                    if (lines.isEmpty()) continue
-                                    val totalChars = lines.sumOf { it.length }.coerceAtLeast(1)
-                                    val segStartTick = ((subStartSec + seg.startSec) * TPS).toLong().coerceIn(0L, totalDur)
-                                    val segEndTick = ((subStartSec + seg.endSec) * TPS).toLong().coerceIn(segStartTick + TPS / 5, totalDur)
-                                    val segDurTick = segEndTick - segStartTick
-                                    var cursor = segStartTick
-                                    for ((lIdx, line) in lines.withIndex()) {
-                                        val lineEnd = if (lIdx == lines.lastIndex) {
-                                            segEndTick
-                                        } else {
-                                            val d = (segDurTick.toDouble() * line.length / totalChars).toLong().coerceAtLeast(TPS / 4)
-                                            min(segEndTick, cursor + d)
-                                        }
-                                        if (lineEnd > cursor) {
-                                            val overlapsTts = speechSpans.any { cursor < it.second && lineEnd > it.first }
-                                            if (!overlapsTts) {
-                                                results += CaptionRecord(alloc++, cursor, lineEnd - cursor, line)
-                                            }
-                                        }
-                                        cursor = lineEnd
-                                    }
-                                }
-
-                                // If Whisper emitted <|endoftext|> well before the end of the voiced window,
-                                // advance to the end of its last transcribed timestamp and continue.
-                                val consumedSamples = (lastSegEndSec * rate).toLong().coerceAtLeast((rate / 2).toLong())
-                                val nextCursor = subStart + consumedSamples
-                                if (nextCursor >= win.second - rate) break
-                                val remVoiced = nextVoicedSample(bucketRms, bucketSamples, nextCursor, win.second, 0.003f) ?: break
-                                subStart = max(nextCursor, remVoiced - (rate / 5))
-                            }
-                        }
-                    }
-                }
-
-                results.sortBy { it.start }
-                if (!job.cancelled.get()) {
-                    onCommit(results)
-                    job.status = CaptionStatus(1.0, "Done", true, null, results.size.toUInt())
-                }
-            } catch (e: Exception) {
-                job.status = CaptionStatus(1.0, "Failed", true, e.message ?: "Captions failed.", 0u)
-            } finally {
-                runCatching { whisper?.close() }
-            }
-        }, "vydra-captions-$jobId").start()
-
-        return jobId
-    }
-
-    private fun hasNonSpeechAudio(snap: ProjectSnapshot): Boolean {
-        for (lane in snap.videoLanes) {
+        val audibleClips = mutableListOf<ClipRecord>()
+        for (lane in snapCopy.videoLanes) {
             for (c in lane.clips) {
-                if (!c.muted && c.volume > 0.0 && snap.items[c.itemId]?.hasAudio == true) return true
+                val item = snapCopy.items[c.itemId]
+                if (!c.muted && c.volume > 0.0 && c.kind == ClipKind.VIDEO && item?.hasAudio == true && item.path.isNotEmpty()) {
+                    audibleClips += c
+                }
             }
         }
-        for (lane in snap.audioLanes) {
+        for (lane in snapCopy.audioLanes) {
             for (c in lane.clips) {
-                if (!c.muted && c.volume > 0.0 && snap.items[c.itemId]?.speech == null) return true
+                val item = snapCopy.items[c.itemId]
+                if (!c.muted && c.volume > 0.0 && item != null && item.path.isNotEmpty()) {
+                    audibleClips += c
+                }
             }
         }
-        return false
+        if (audibleClips.isEmpty()) {
+            throw MobileException("Add voiceover or audio to the timeline first.")
+        }
+        val audibleEndTicks = audibleClips.maxOfOrNull { it.end } ?: 0L
+        if (audibleEndTicks <= 0L) {
+            throw MobileException("Add voiceover or audio to the timeline first.")
+        }
+
+        val assetId = if (audibleClips.map { it.itemId }.distinct().size == 1) {
+            audibleClips.first().itemId.toString()
+        } else {
+            "timeline_${projectId.ifBlank { "default" }}"
+        }
+
+        val targetRate = 16_000
+        snapCopy.sampleRate = targetRate
+        val renderer = Renderer(snapCopy, 0L)
+        val ticksPerSample = (TPS / targetRate).coerceAtLeast(1L)
+        val totalSamples = ((audibleEndTicks + ticksPerSample - 1L) / ticksPerSample).coerceAtLeast(1L)
+
+        outWavFile.parentFile?.mkdirs()
+        val maxAbs = writeMonoPcm16Wav(
+            renderer = renderer,
+            sampleRate = targetRate,
+            totalSamples = totalSamples,
+            outFile = outWavFile,
+        )
+        if (maxAbs < 1e-5f || !outWavFile.isFile || outWavFile.length() <= 44L) {
+            runCatching { outWavFile.delete() }
+            throw MobileException("No audible speech or sound was found on the timeline.")
+        }
+
+        val durationSec = audibleEndTicks.toDouble() / TPS.toDouble()
+        return PreparedCaptionAudio(
+            durationSeconds = durationSec,
+            audioAssetId = assetId,
+        )
     }
 
-    private fun mixRangeStereo(
+    internal fun writeMonoPcm16Wav(
         renderer: Renderer,
-        startSample: Long,
+        sampleRate: Int,
         totalSamples: Long,
-        rate: Int,
-    ): FloatArray {
-        val total = totalSamples.coerceIn(0L, 30L * rate).toInt()
-        if (total == 0) return FloatArray(0)
-        val out = FloatArray(total * 2)
-        val chunkLimit = (4L * rate).toInt().coerceAtLeast(8192)
-        var offset = 0
-        while (offset < total) {
-            val n = min(chunkLimit, total - offset)
-            val bytes = renderer.mix(startSample + offset, n.toUInt())
-            val fb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-            val avail = min(n * 2, fb.remaining())
-            fb.get(out, offset * 2, avail)
-            offset += n
-        }
-        return out
-    }
+        outFile: File,
+    ): Float {
+        val dataByteSize = (totalSamples * 2L).coerceAtMost(0x7FFF_FF00L)
+        val clampedSamples = dataByteSize / 2L
+        var peakAbs = 0f
 
-    private fun nextVoicedSample(
-        bucketRms: List<Float>,
-        bucketSamples: Int,
-        fromSample: Long,
-        untilSample: Long,
-        threshold: Float,
-    ): Long? {
-        val startBucket = (fromSample / bucketSamples).toInt().coerceAtLeast(0)
-        val endBucket = min(bucketRms.size, ((untilSample + bucketSamples - 1) / bucketSamples).toInt())
-        for (b in startBucket until endBucket) {
-            if (bucketRms[b] > threshold) {
-                return max(fromSample, b.toLong() * bucketSamples)
-            }
-        }
-        return null
-    }
+        outFile.outputStream().buffered(65536).use { rawOut ->
+            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+            header.put("RIFF".toByteArray(Charsets.US_ASCII))
+            header.putInt((36L + dataByteSize).toInt())
+            header.put("WAVE".toByteArray(Charsets.US_ASCII))
+            header.put("fmt ".toByteArray(Charsets.US_ASCII))
+            header.putInt(16) // PCM fmt chunk size
+            header.putShort(1) // PCM format
+            header.putShort(1) // mono
+            header.putInt(sampleRate)
+            header.putInt(sampleRate * 2) // byteRate = sampleRate * channels * 2
+            header.putShort(2) // blockAlign
+            header.putShort(16) // bitsPerSample
+            header.put("data".toByteArray(Charsets.US_ASCII))
+            header.putInt(dataByteSize.toInt())
+            rawOut.write(header.array())
 
-    internal fun buildVoicedWindows(
-        bucketRms: List<Float>,
-        rate: Int,
-        bucketSamples: Int,
-        totalSamples: Long,
-    ): List<Pair<Long, Long>> {
-        if (bucketRms.isEmpty()) return emptyList()
-        val threshold = 0.003f
-        val maxWindowBuckets = 280 // 28.0 seconds at 100ms buckets
-        val padBuckets = 3         // 300ms context padding before/after speech
-        val windows = mutableListOf<Pair<Long, Long>>()
-
-        var i = 0
-        while (i < bucketRms.size) {
-            if (bucketRms[i] <= threshold) {
-                i++
-                continue
-            }
-            val startBucket = max(0, i - padBuckets)
-            var endBucket = min(bucketRms.size, i + 1)
-            var silenceRun = 0
-            var j = i + 1
-            while (j < bucketRms.size) {
-                if (bucketRms[j] > threshold) {
-                    endBucket = min(bucketRms.size, j + 1 + padBuckets)
-                    silenceRun = 0
-                } else {
-                    silenceRun++
-                    // Close window cleanly after >= 1.4s of silence
-                    if (silenceRun >= 14) break
+            val chunkFrames = (sampleRate * 4).toLong().coerceAtLeast(8192L)
+            val pcmBytes = ByteArray((chunkFrames * 2L).toInt())
+            var pos = 0L
+            while (pos < clampedSamples) {
+                val n = min(chunkFrames, clampedSamples - pos).toInt()
+                val stereoBytes = renderer.mix(pos, n.toUInt())
+                val fb = ByteBuffer.wrap(stereoBytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                var bi = 0
+                for (i in 0 until n) {
+                    val l = if (fb.hasRemaining()) fb.get() else 0f
+                    val r = if (fb.hasRemaining()) fb.get() else l
+                    val mono = (0.5f * (l + r)).coerceIn(-1f, 1f)
+                    val a = kotlin.math.abs(mono)
+                    if (a > peakAbs) peakAbs = a
+                    val s = (mono * 32767f).toInt().coerceIn(-32768, 32767)
+                    pcmBytes[bi++] = (s and 0xFF).toByte()
+                    pcmBytes[bi++] = ((s ushr 8) and 0xFF).toByte()
                 }
-                if (j - startBucket >= maxWindowBuckets) {
-                    // Find quietest point inside the last 6 seconds to avoid splitting mid-word
-                    val searchFrom = max(startBucket + 180, j - 60)
-                    var bestSplit = j
-                    var bestRms = Float.MAX_VALUE
-                    for (k in searchFrom..j) {
-                        if (bucketRms[k] < bestRms) {
-                            bestRms = bucketRms[k]
-                            bestSplit = k
-                        }
+                rawOut.write(pcmBytes, 0, n * 2)
+                pos += n
+            }
+        }
+        return peakAbs
+    }
+
+    fun applyOnlineCaptions(store: ProjectStore, transcript: TranscriptData): Int {
+        var count = 0
+        store.recordEdit("Captions") { snap ->
+            val records = buildCaptionRecordsFromTranscript(transcript, snap)
+            val look = snap.captionTrack?.look ?: CaptionLook(1.0, CaptionPosition.BOTTOM, false)
+            val trackId = snap.captionTrack?.id ?: snap.allocId()
+            snap.captionTrack = CaptionTrackRecord(
+                id = trackId,
+                look = look,
+                captions = records.toMutableList(),
+                transcript = transcript,
+            )
+            count = records.size
+        }
+        return count
+    }
+
+    fun buildCaptionRecordsFromTranscript(
+        transcript: TranscriptData,
+        snap: ProjectSnapshot,
+    ): List<CaptionRecord> {
+        val minDur = (TPS / 5).coerceAtLeast(snap.frameDuration())
+        val out = mutableListOf<CaptionRecord>()
+        var lastEnd = 0L
+
+        for (seg in transcript.segments) {
+            val words = seg.words
+            if (words.isNotEmpty()) {
+                val chunk = mutableListOf<TranscriptWord>()
+                fun flushChunk() {
+                    if (chunk.isEmpty()) return
+                    val text = chunk.joinToString(" ") { it.word }.trim()
+                    if (text.isNotEmpty()) {
+                        val rawStart = snap.snapNearest((chunk.first().startSec * TPS).toLong()).coerceAtLeast(lastEnd)
+                        val rawEnd = snap.snapNearest((chunk.last().endSec * TPS).toLong()).coerceAtLeast(rawStart + minDur)
+                        out += CaptionRecord(
+                            id = snap.allocId(),
+                            start = rawStart,
+                            duration = rawEnd - rawStart,
+                            text = text,
+                        )
+                        lastEnd = rawEnd
                     }
-                    endBucket = bestSplit + 1
-                    break
+                    chunk.clear()
                 }
-                j++
+
+                for (w in words) {
+                    chunk += w
+                    val spanSec = w.endSec - chunk.first().startSec
+                    val lastChar = w.word.trim().lastOrNull()
+                    val sentenceBreak = lastChar == '.' || lastChar == '!' || lastChar == '?'
+                    val clauseBreak = (lastChar == ',' || lastChar == ';' || lastChar == ':') && chunk.size >= 4
+                    if (chunk.size >= 7 || sentenceBreak || clauseBreak || (spanSec >= 3.2 && chunk.size >= 2)) {
+                        flushChunk()
+                    }
+                }
+                flushChunk()
+            } else if (seg.text.isNotBlank()) {
+                val lines = splitSentences(seg.text)
+                if (lines.isEmpty()) continue
+                val totalChars = lines.sumOf { it.length }.coerceAtLeast(1)
+                val segStart = snap.snapNearest((seg.startSec * TPS).toLong()).coerceAtLeast(lastEnd)
+                val segEnd = snap.snapNearest((seg.endSec * TPS).toLong()).coerceAtLeast(segStart + minDur)
+                val segDur = segEnd - segStart
+                var cursor = segStart
+                for ((idx, line) in lines.withIndex()) {
+                    val end = if (idx == lines.lastIndex) {
+                        segEnd
+                    } else {
+                        val d = (segDur.toDouble() * line.length / totalChars).toLong().coerceAtLeast(minDur)
+                        min(segEnd, cursor + d)
+                    }
+                    if (end > cursor) {
+                        out += CaptionRecord(snap.allocId(), cursor, end - cursor, line)
+                        lastEnd = end
+                    }
+                    cursor = end
+                }
             }
-            val startSample = startBucket.toLong() * bucketSamples
-            val endSample = min(totalSamples, endBucket.toLong() * bucketSamples)
-            if (endSample - startSample >= rate / 4) {
-                windows += startSample to endSample
-            }
-            i = max(i + 1, endBucket)
         }
-        return windows
-    }
 
-    fun captionStatus(jobId: Long): CaptionStatus =
-        captionJobs[jobId]?.status ?: CaptionStatus(1.0, "Done", true, "Unknown caption job.", 0u)
-
-    fun cancelCaptions(jobId: Long) {
-        captionJobs[jobId]?.cancelled?.set(true)
+        out.sortBy { it.start }
+        return out
     }
 
     fun captionLook(store: ProjectStore): CaptionLook? = store.snapshot.captionTrack?.look?.copy()

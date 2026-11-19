@@ -210,4 +210,93 @@ class SupabaseConfigAndJsonTest {
         assertEquals(null, SupabaseService.supportedAudioExtensionForMimeType("text/html"))
         assertEquals(null, SupabaseService.supportedAudioExtensionForMimeType("application/json"))
     }
+
+    @Test
+    fun whisperCaptionsParsingSupportsNestedSegmentsWordsAndWrappers() {
+        val rawWhisperX = """
+            {
+              "id": "cap-row-1",
+              "project_id": "proj-42",
+              "audio_asset_id": "asset-7",
+              "language": "en",
+              "full_transcript": "Welcome to Vydra. AI learns from 100 examples.",
+              "audio_duration_seconds": 6.4,
+              "segments": [
+                {
+                  "start": 0.12,
+                  "end": 2.40,
+                  "text": "Welcome to Vydra.",
+                  "words": [
+                    {"word": "Welcome", "start": 0.12, "end": 0.72},
+                    {"word": "to", "start": 0.75, "end": 0.95},
+                    {"word": "Vydra.", "start": 1.00, "end": 2.40}
+                  ]
+                },
+                {
+                  "start": 2.60,
+                  "end": 6.20,
+                  "text": "AI learns from 100 examples.",
+                  "words": [
+                    {"word": "AI", "start": 2.60, "end": 3.05},
+                    {"word": "learns", "start": 3.10, "end": 3.70},
+                    {"word": "from", "start": 3.75, "end": 4.10},
+                    {"word": "100"},
+                    {"word": "examples.", "start": 4.80, "end": 6.20}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = SupabaseService.parseWhisperCaptionsJson(rawWhisperX)
+        assertNotNull(parsed)
+        assertEquals("en", parsed!!.language)
+        assertEquals("cap-row-1", parsed.captionRecordId)
+        assertEquals("proj-42", parsed.projectId)
+        assertEquals("asset-7", parsed.audioAssetId)
+        assertEquals(2, parsed.segments.size)
+        assertEquals(8, parsed.allWords().size)
+        // Unaligned numeral "100" receives interpolated timestamps between "from" and "examples."
+        val numeralWord = parsed.segments[1].words[3]
+        assertEquals("100", numeralWord.word)
+        assertTrue(numeralWord.startSec >= 4.09)
+        assertTrue(numeralWord.endSec <= 4.81)
+
+        // Supabase video_captions row envelope with stringified segments array
+        val wrappedRow = """
+            [
+              {
+                "id": "vc-99",
+                "language": "es",
+                "segments": "[{\"start\":0.5,\"end\":2.1,\"text\":\"Hola mundo\",\"words\":[{\"word\":\"Hola\",\"start\":0.5,\"end\":1.1},{\"word\":\"mundo\",\"start\":1.2,\"end\":2.1}]}]"
+              }
+            ]
+        """.trimIndent()
+        val parsedWrapped = SupabaseService.parseWhisperCaptionsJson(wrappedRow)
+        assertNotNull(parsedWrapped)
+        assertEquals("es", parsedWrapped!!.language)
+        assertEquals("vc-99", parsedWrapped.captionRecordId)
+        assertEquals(2, parsedWrapped.allWords().size)
+
+        // Empty / error responses never return fake captions
+        assertEquals(null, SupabaseService.parseWhisperCaptionsJson("""{"error":true,"message":"WhisperX failed"}"""))
+        assertEquals(null, SupabaseService.parseWhisperCaptionsJson("{}"))
+    }
+
+    @Test
+    fun signedStorageUrlResolutionHandlesAllPathShapes() {
+        val base = "https://rqnbumhburadomrdmzhp.supabase.co"
+        assertEquals(
+            "$base/storage/v1/object/sign/captions/u/a.wav?token=xyz",
+            SupabaseService.resolveSignedStorageUrl(base, "/object/sign/captions/u/a.wav?token=xyz"),
+        )
+        assertEquals(
+            "$base/storage/v1/object/sign/captions/u/a.wav?token=xyz",
+            SupabaseService.resolveSignedStorageUrl(base, "/storage/v1/object/sign/captions/u/a.wav?token=xyz"),
+        )
+        assertEquals(
+            "https://cdn.example.com/signed.wav",
+            SupabaseService.resolveSignedStorageUrl(base, "https://cdn.example.com/signed.wav"),
+        )
+    }
 }

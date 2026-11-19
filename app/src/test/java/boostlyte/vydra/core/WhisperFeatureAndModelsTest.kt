@@ -149,22 +149,25 @@ class WhisperFeatureAndModelsTest {
     }
 
     @Test
-    fun voicedWindowsSplitLongContinuousAudioUnderMaxWindow() {
-        // 40 seconds of continuous speech (400 x 100ms buckets) with a brief pause at 25s
-        val rms = MutableList(400) { idx -> if (idx in 250..253) 0.001f else 0.05f }
-        val windows = SpeechAndCaptions.buildVoicedWindows(
-            bucketRms = rms,
-            rate = 16_000,
-            bucketSamples = 1_600,
-            totalSamples = 400L * 1_600L,
-        )
-        assertEquals(2, windows.size)
-        for ((s, e) in windows) {
-            val sec = (e - s) / 16_000.0
-            assertTrue("Each Whisper chunk must fit within 30s (was ${sec}s)", sec <= 30.0)
+    fun buildCaptionRecordsSplitsLongSegmentsUsingExactWordTimestamps() {
+        val snap = ProjectSnapshot()
+        val words = (0 until 12).map { idx ->
+            val start = 0.5 + idx * 0.4
+            TranscriptWord("word$idx" + if (idx == 5) "." else "", start, start + 0.35)
         }
-        // First split should pick the quiet pause around 25s
-        assertTrue(windows[0].second in (248L * 1600L)..(256L * 1600L))
+        val transcript = TranscriptData(
+            language = "en",
+            fullTranscript = words.joinToString(" ") { it.word },
+            audioDurationSeconds = 6.0,
+            segments = listOf(
+                TranscriptSegment(0.5, 5.25, words.joinToString(" ") { it.word }, words),
+            ),
+        )
+        val captions = SpeechAndCaptions.buildCaptionRecordsFromTranscript(transcript, snap)
+        assertEquals(2, captions.size)
+        assertEquals("word0 word1 word2 word3 word4 word5.", captions[0].text)
+        assertEquals("word6 word7 word8 word9 word10 word11", captions[1].text)
+        assertTrue(captions[0].end <= captions[1].start)
     }
 
     @Test

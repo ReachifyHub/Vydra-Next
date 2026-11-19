@@ -154,21 +154,26 @@ class MobileSession {
         SpeechAndCaptions.editSpeechFile(store, clip.toLong(), path, settings).toULong()
     }
 
-    fun startCaptions(model: String, language: String): ULong = synchronized(lock) {
-        SpeechAndCaptions.startCaptions(store, model, language) { captions ->
-            synchronized(lock) {
-                store.recordEdit("Captions") { snap ->
-                    val look = snap.captionTrack?.look ?: CaptionLook(1.0, CaptionPosition.BOTTOM, false)
-                    val trackId = snap.captionTrack?.id ?: snap.allocId()
-                    snap.captionTrack = CaptionTrackRecord(trackId, look, captions.toMutableList())
-                }
-            }
-        }.toULong()
+    fun prepareTimelineAudioForCaptions(projectId: String, outFilePath: String): SpeechAndCaptions.PreparedCaptionAudio =
+        synchronized(lock) {
+            SpeechAndCaptions.prepareTimelineAudioForCaptions(store, projectId, File(outFilePath))
+        }
+
+    fun applyOnlineCaptions(transcript: TranscriptData): Int = synchronized(lock) {
+        SpeechAndCaptions.applyOnlineCaptions(store, transcript)
     }
 
-    fun captionStatus(job: ULong): CaptionStatus = SpeechAndCaptions.captionStatus(job.toLong())
+    fun previewAutoAssemble(sceneMapText: String): AutoAssemblePreview = synchronized(lock) {
+        AutoAssemble.previewAutoAssemble(store.snapshot, sceneMapText)
+    }
 
-    fun cancelCaptions(job: ULong) = SpeechAndCaptions.cancelCaptions(job.toLong())
+    fun applyAutoAssemble(
+        sceneMapText: String,
+        applyKenBurns: Boolean = true,
+        applyTransitions: Boolean = true,
+    ): AutoAssembleResult = synchronized(lock) {
+        AutoAssemble.applyAutoAssemble(store, sceneMapText, applyKenBurns, applyTransitions)
+    }
 
     fun captionLook(): CaptionLook? = synchronized(lock) { SpeechAndCaptions.captionLook(store) }
 

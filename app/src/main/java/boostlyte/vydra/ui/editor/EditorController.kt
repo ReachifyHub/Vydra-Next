@@ -11,12 +11,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import boostlyte.vydra.cloud.CaptionsGenerateResult
 import boostlyte.vydra.cloud.CatalogVoice
 import boostlyte.vydra.cloud.SupabaseService
 import boostlyte.vydra.cloud.TtsGenerateResult
 import boostlyte.vydra.cloud.UserProfile
 import boostlyte.vydra.cloud.VoiceCatalogResult
 import boostlyte.vydra.cloud.VoicePreviewResult
+import boostlyte.vydra.core.AutoAssemblePreview
+import boostlyte.vydra.core.AutoAssembleResult
 import boostlyte.vydra.core.CaptionInfo
 import boostlyte.vydra.core.CaptionLook
 import boostlyte.vydra.core.CaptionStatus
@@ -64,6 +67,8 @@ sealed interface Panel {
     data object Voiceover : Panel
     /** Captions: make them, and their look. */
     data object Captions : Panel
+    /** Auto Assemble: match imported images to saved caption timestamps via Scene Map. */
+    data object AutoAssemble : Panel
     /** Text to speech: new speech ([clip] empty) or saying a speech clip again. */
     data class Speech(val clip: ULong?) : Panel
 }
@@ -146,6 +151,8 @@ class EditorController(
     var typing by mutableStateOf("")
     /** A clip is being dragged or trimmed: tools wait. */
     var gesture by mutableStateOf(false)
+    /** Scene Map text preserved while user switches between Auto Assemble and Captions. */
+    var sceneMapDraft by mutableStateOf("")
 
     val media = MediaCache(engine, scope)
     private var renderer: Renderer? = null
@@ -296,7 +303,7 @@ class EditorController(
     suspend fun close() {
         stop()
         cancelProxies()
-        captionJob?.let { job -> runCatching { engine.command { cancelCaptions(job) } } }
+        cancelCaptions()
         saveJob?.cancel()
         save()
         savePoster()
@@ -792,48 +799,111 @@ class EditorController(
         }
     }
 
-    // ---- captions ----
+    // ---- captions & auto assemble ----
 
     /** Captions being made: how far along (null when nothing is running). */
     var captionProgress by mutableStateOf<CaptionStatus?>(null)
         private set
-    private var captionJob: ULong? = null
+    private var captionOnlineJob: Job? = null
+    @Volatile
+    private var captionCancelled = false
 
-    /** Make captions from what is said, with speech model [model] in [language] ("auto" detects it). */
+    val hasGeneratedCaptions: Boolean
+        get() {
+            val t = timeline ?: return false
+            return t.captions.isNotEmpty() && t.hasTranscriptTimestamps
+        }
+
+    /**
+     * Generates free online WhisperX captions via Supabase `transcribe-whisper`.
+     * Never deducts transcription credits and never returns fake/mock captions on failure.
+     */
     fun makeCaptions(model: String, language: String) {
         if (captionProgress != null) return
         stop()
-        captionProgress = CaptionStatus(0.0, "Getting ready…", false, null, 0u)
-        scope.launch {
+        captionCancelled = false
+        captionProgress = CaptionStatus(0.08, "Preparing voiceover audio…", false, null, 0u)
+        captionOnlineJob = scope.launch {
+            val baseCache = SpeechRuntime.appContext?.cacheDir ?: project.dir
+            val tmpWav = File(baseCache, "captions_upload_${project.id}_${System.currentTimeMillis()}.wav")
             try {
-                val job = engine.command { startCaptions(model, language) }
-                captionJob = job
-                while (true) {
-                    val st = engine.command { captionStatus(job) }
-                    captionProgress = st
-                    if (st.finished) {
-                        when {
-                            st.error == "cancelled" -> {}
-                            st.error != null -> host.tell(st.error ?: "")
-                            st.captions == 0u -> host.tell("No speech was heard, so there are no captions.")
+                val prepared = engine.command {
+                    prepareTimelineAudioForCaptions(project.id, tmpWav.absolutePath)
+                }
+                if (captionCancelled || !isActive) return@launch
+
+                when (
+                    val res = host.supabaseService.transcribeCaptions(
+                        audioFile = tmpWav,
+                        audioDurationSeconds = prepared.durationSeconds,
+                        projectId = project.id,
+                        audioAssetId = prepared.audioAssetId,
+                        language = language,
+                        model = model,
+                        isCancelled = { captionCancelled },
+                        onStage = { frac, stage ->
+                            scope.launch(androidx.compose.ui.platform.AndroidUiDispatcher.Main) {
+                                if (captionProgress != null && !captionCancelled) {
+                                    captionProgress = CaptionStatus(frac.coerceIn(0.05, 0.95), stage, false, null, 0u)
+                                }
+                            }
+                        },
+                    )
+                ) {
+                    is CaptionsGenerateResult.Success -> {
+                        if (captionCancelled || !isActive) return@launch
+                        captionProgress = CaptionStatus(0.95, "Saving captions…", false, null, 0u)
+                        val count = engine.command { applyOnlineCaptions(res.transcript) }
+                        if (count == 0) {
+                            host.tell("No spoken words with timestamps were returned.")
                         }
-                        break
                     }
-                    delay(300)
+                    is CaptionsGenerateResult.AuthRequired -> {
+                        if (!captionCancelled) host.tell(res.message)
+                    }
+                    is CaptionsGenerateResult.Error -> {
+                        if (!captionCancelled && res.message != "cancelled") host.tell(res.message)
+                    }
                 }
             } catch (e: Exception) {
-                host.tell(e.userMessage)
+                if (!captionCancelled) host.tell(e.userMessage)
             } finally {
-                captionJob = null
+                withContext(Dispatchers.IO) { runCatching { tmpWav.delete() } }
+                captionOnlineJob = null
                 captionProgress = null
             }
             refresh()
+            save()
         }
     }
 
     fun cancelCaptions() {
-        val job = captionJob ?: return
-        scope.launch { runCatching { engine.command { cancelCaptions(job) } } }
+        captionCancelled = true
+        captionOnlineJob?.cancel()
+        captionOnlineJob = null
+        captionProgress = null
+    }
+
+    suspend fun previewAutoAssemble(sceneMap: String): AutoAssemblePreview? =
+        runCatching { engine.command { previewAutoAssemble(sceneMap) } }.getOrNull()
+
+    suspend fun runAutoAssemble(
+        sceneMap: String,
+        applyKenBurns: Boolean,
+        applyTransitions: Boolean,
+    ): AutoAssembleResult? {
+        stop()
+        return try {
+            val result = engine.command {
+                applyAutoAssemble(sceneMap, applyKenBurns, applyTransitions)
+            }
+            refresh()
+            save()
+            result
+        } catch (e: Exception) {
+            host.tell(e.userMessage)
+            null
+        }
     }
 
     suspend fun captionLook(): CaptionLook? = runCatching { engine.command { captionLook() } }.getOrNull()

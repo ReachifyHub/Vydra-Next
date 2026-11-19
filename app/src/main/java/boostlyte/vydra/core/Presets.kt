@@ -51,6 +51,22 @@ data class TextPresetSpec(
     val shadow: Boolean,
 )
 
+data class KenBurnsSpec(
+    val id: String,
+    val startZoom: Float,
+    val endZoom: Float,
+    val startPanX: Float,
+    val endPanX: Float,
+    val startPanY: Float,
+    val endPanY: Float,
+)
+
+data class KenBurnsTransform(
+    val scale: Float,
+    val panX: Float,
+    val panY: Float,
+)
+
 object PresetsCatalog {
     val LOOKS: List<LookSpec> = listOf(
         LookSpec("colorful", "Colorful", saturation = 35.0, vibrance = 25.0, contrast = 10.0),
@@ -218,6 +234,59 @@ object PresetsCatalog {
             background = p.background,
             stroke = p.stroke,
             shadow = p.shadow,
+        )
+    }
+
+    val KEN_BURNS: List<KenBurnsSpec> = listOf(
+        KenBurnsSpec("kb_zoom_in", 1.03f, 1.15f, 0.0f, 0.0f, 0.15f, -0.15f),
+        KenBurnsSpec("kb_zoom_out", 1.16f, 1.04f, 0.0f, 0.0f, -0.15f, 0.15f),
+        KenBurnsSpec("kb_pan_right", 1.12f, 1.14f, -0.82f, 0.82f, 0.0f, 0.0f),
+        KenBurnsSpec("kb_pan_left", 1.12f, 1.14f, 0.82f, -0.82f, 0.0f, 0.0f),
+        KenBurnsSpec("kb_pan_up", 1.13f, 1.15f, 0.0f, 0.0f, 0.82f, -0.82f),
+        KenBurnsSpec("kb_pan_down", 1.13f, 1.15f, 0.0f, 0.0f, -0.82f, 0.82f),
+        KenBurnsSpec("kb_diag_in_ne", 1.04f, 1.16f, -0.68f, 0.68f, 0.68f, -0.68f),
+        KenBurnsSpec("kb_diag_out_sw", 1.16f, 1.04f, 0.68f, -0.68f, -0.68f, 0.68f),
+        KenBurnsSpec("kb_diag_in_nw", 1.04f, 1.16f, 0.68f, -0.68f, 0.68f, -0.68f),
+        KenBurnsSpec("kb_diag_out_se", 1.16f, 1.04f, -0.68f, 0.68f, -0.68f, 0.68f),
+    )
+
+    fun findKenBurns(id: String): KenBurnsSpec? = KEN_BURNS.firstOrNull { it.id == id }
+
+    /**
+     * Computes duration-normalized Ken Burns scale and pixel pan offsets for [progress] in 0f..1f.
+     * Guarantees rendered edges stay outside [outW] x [outH] so no black borders appear.
+     */
+    fun computeKenBurnsTransform(
+        motionId: String,
+        progress: Float,
+        baseWidth: Float,
+        baseHeight: Float,
+        outW: Float,
+        outH: Float,
+        userScale: Float = 1f,
+    ): KenBurnsTransform {
+        val spec = findKenBurns(motionId) ?: return KenBurnsTransform(1f, 0f, 0f)
+        val p = progress.coerceIn(0f, 1f)
+        // Blend smoothstep with linear velocity so motion starts/stops gently without stalling
+        val smooth = p * p * (3f - 2f * p)
+        val t = 0.25f * smooth + 0.75f * p
+        val kbZoom = spec.startZoom + (spec.endZoom - spec.startZoom) * t
+        val panFracX = (spec.startPanX + (spec.endPanX - spec.startPanX) * t).coerceIn(-0.92f, 0.92f)
+        val panFracY = (spec.startPanY + (spec.endPanY - spec.startPanY) * t).coerceIn(-0.92f, 0.92f)
+
+        val bw = baseWidth.coerceAtLeast(1f)
+        val bh = baseHeight.coerceAtLeast(1f)
+        val coverScale = kotlin.math.max(1f, kotlin.math.max(outW / bw, outH / bh))
+        val effectiveFactor = coverScale * kbZoom
+        val drawnW = bw * effectiveFactor * userScale.coerceAtLeast(0.1f)
+        val drawnH = bh * effectiveFactor * userScale.coerceAtLeast(0.1f)
+        val maxPanX = kotlin.math.max(0f, (drawnW - outW) / 2f)
+        val maxPanY = kotlin.math.max(0f, (drawnH - outH) / 2f)
+
+        return KenBurnsTransform(
+            scale = effectiveFactor,
+            panX = panFracX * maxPanX,
+            panY = panFracY * maxPanY,
         )
     }
 

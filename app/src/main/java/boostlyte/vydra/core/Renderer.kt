@@ -330,7 +330,26 @@ class Renderer(
         draft: Boolean,
     ) {
         if (c.opacity <= 0.001) return
-        val maxTarget = (max(outW, outH) * c.scale.coerceIn(0.25, 2.0)).roundToInt().coerceIn(64, 2160)
+        val progress = ((time - c.start).toDouble() / c.duration.coerceAtLeast(1L).toDouble())
+            .toFloat()
+            .coerceIn(0f, 1f)
+        val (baseW, baseH) = TimelineEdits.baseClipBox(snapshot, c)
+        val bw = (baseW * scaleToCanvas).toFloat().coerceAtLeast(1f)
+        val bh = (baseH * scaleToCanvas).toFloat().coerceAtLeast(1f)
+        val kb = if (c.motion.isNotEmpty()) {
+            PresetsCatalog.computeKenBurnsTransform(
+                motionId = c.motion,
+                progress = progress,
+                baseWidth = bw,
+                baseHeight = bh,
+                outW = outW.toFloat(),
+                outH = outH.toFloat(),
+                userScale = c.scale.toFloat(),
+            )
+        } else {
+            KenBurnsTransform(1f, 0f, 0f)
+        }
+        val maxTarget = (max(outW, outH) * (c.scale * kb.scale).coerceIn(0.25, 2.5)).roundToInt().coerceIn(64, 2160)
         val raw = loadClipSourceBitmap(c, time, maxTarget, draft) ?: return
         var processed = raw
         var ownsProcessed = false
@@ -347,11 +366,8 @@ class Renderer(
             processed = effected
         }
 
-        val (baseW, baseH) = TimelineEdits.baseClipBox(snapshot, c)
-        val bw = (baseW * scaleToCanvas).toFloat().coerceAtLeast(1f)
-        val bh = (baseH * scaleToCanvas).toFloat().coerceAtLeast(1f)
-        val cx = ((c.posX ?: (snapshot.width / 2.0)) * scaleToCanvas).toFloat()
-        val cy = ((c.posY ?: (snapshot.height / 2.0)) * scaleToCanvas).toFloat()
+        val cx = ((c.posX ?: (snapshot.width / 2.0)) * scaleToCanvas).toFloat() + kb.panX
+        val cy = ((c.posY ?: (snapshot.height / 2.0)) * scaleToCanvas).toFloat() + kb.panY
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             alpha = (c.opacity.coerceIn(0.0, 1.0) * 255).roundToInt()
@@ -360,8 +376,8 @@ class Renderer(
             postScale(bw / processed.width.coerceAtLeast(1), bh / processed.height.coerceAtLeast(1))
             postTranslate(-bw / 2f, -bh / 2f)
             postScale(
-                (c.scale * if (c.mirrored) -1.0 else 1.0).toFloat(),
-                (c.scale * if (c.flipped) -1.0 else 1.0).toFloat(),
+                (c.scale * kb.scale * if (c.mirrored) -1.0 else 1.0).toFloat(),
+                (c.scale * kb.scale * if (c.flipped) -1.0 else 1.0).toFloat(),
             )
             postRotate(c.rotation.toFloat())
             postTranslate(cx, cy)

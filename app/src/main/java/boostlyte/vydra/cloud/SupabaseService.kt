@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
 import boostlyte.vydra.BuildConfig
+import boostlyte.vydra.core.TranscriptData
+import boostlyte.vydra.core.TranscriptSegment
+import boostlyte.vydra.core.TranscriptWord
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -105,6 +108,12 @@ sealed interface TtsGenerateResult {
     data class InsufficientCredits(val message: String) : TtsGenerateResult
     data class AuthRequired(val message: String) : TtsGenerateResult
     data class Error(val message: String) : TtsGenerateResult
+}
+
+sealed interface CaptionsGenerateResult {
+    data class Success(val transcript: TranscriptData) : CaptionsGenerateResult
+    data class AuthRequired(val message: String) : CaptionsGenerateResult
+    data class Error(val message: String) : CaptionsGenerateResult
 }
 
 private data class HttpResponse(val code: Int, val body: String)
@@ -678,6 +687,241 @@ class SupabaseService(context: Context) {
         }
     }
 
+    /**
+     * Uploads [audioFile] to Supabase Storage to obtain an accessible [audioUrl] and invokes
+     * the existing `transcribe-whisper` Edge Function (WhisperX + `video_captions`).
+     * Captions are FREE: never deducts transcription credits.
+     */
+    suspend fun transcribeCaptions(
+        audioFile: File,
+        audioDurationSeconds: Double,
+        projectId: String,
+        audioAssetId: String,
+        language: String = "auto",
+        model: String = "whisper-small",
+        isCancelled: () -> Boolean = { false },
+        onStage: (Double, String) -> Unit = { _, _ -> },
+    ): CaptionsGenerateResult = withContext(Dispatchers.IO) {
+        val status = configStatus()
+        if (!status.isConfigured) {
+            return@withContext CaptionsGenerateResult.Error("Supabase is not configured.")
+        }
+        if (!audioFile.isFile || audioFile.length() == 0L) {
+            return@withContext CaptionsGenerateResult.Error("Prepared voiceover audio file is missing or empty.")
+        }
+        val key = BuildConfig.SUPABASE_PUBLISHABLE_KEY.trim()
+        val existing = currentSession()
+            ?: return@withContext CaptionsGenerateResult.AuthRequired("Sign in in Settings to generate captions.")
+        val session = ensureFreshSession(status.url, key, existing) ?: run {
+            clearLocalSession()
+            return@withContext CaptionsGenerateResult.AuthRequired("Session expired. Please sign in again.")
+        }
+        if (isCancelled()) return@withContext CaptionsGenerateResult.Error("cancelled")
+
+        onStage(0.28, "Uploading audio for captions…")
+        val uploadedUrl = uploadAudioForTranscription(
+            baseUrl = status.url,
+            apiKey = key,
+            session = session,
+            audioFile = audioFile,
+            projectId = projectId,
+        ) ?: return@withContext CaptionsGenerateResult.Error(
+            "Could not upload voiceover audio to Supabase Storage. Check your connection and storage bucket permissions."
+        )
+        if (isCancelled()) return@withContext CaptionsGenerateResult.Error("cancelled")
+
+        onStage(0.50, "Transcribing with WhisperX…")
+        val cleanLang = language.trim().lowercase(Locale.US)
+        val bodyObj = JSONObject()
+            .put("audioUrl", uploadedUrl)
+            .put("audioDurationSeconds", audioDurationSeconds.coerceAtLeast(0.1))
+            .put("projectId", projectId)
+            .put("audioAssetId", audioAssetId)
+        if (cleanLang.isNotEmpty() && cleanLang != "auto" && cleanLang != "detect") {
+            bodyObj.put("language", cleanLang)
+        }
+        if (model.isNotBlank()) {
+            bodyObj.put("speechModel", if (model == "whisper-base") "faster" else "more_accurate")
+        }
+
+        runCatching {
+            val res = request(
+                method = "POST",
+                url = "${status.url}/functions/v1/transcribe-whisper",
+                apiKey = key,
+                bearer = session.accessToken,
+                body = bodyObj.toString(),
+                readTimeoutMs = 180_000,
+            )
+            if (isCancelled()) return@runCatching CaptionsGenerateResult.Error("cancelled")
+            when {
+                res.code == 401 || res.code == 403 -> {
+                    CaptionsGenerateResult.AuthRequired("Please sign in again to generate captions.")
+                }
+                res.code in 200..299 -> {
+                    val parsed = parseWhisperCaptionsJson(
+                        body = res.body,
+                        fallbackLanguage = if (cleanLang.isEmpty() || cleanLang == "auto") "en" else cleanLang,
+                        fallbackDurationSec = audioDurationSeconds,
+                        projectId = projectId,
+                        audioAssetId = audioAssetId,
+                    )
+                    if (parsed == null || (parsed.segments.isEmpty() && parsed.fullTranscript.isBlank())) {
+                        CaptionsGenerateResult.Error("WhisperX returned no spoken speech or valid timestamps.")
+                    } else {
+                        CaptionsGenerateResult.Success(parsed)
+                    }
+                }
+                else -> {
+                    CaptionsGenerateResult.Error(parseErrorMessage(res.body, res.code))
+                }
+            }
+        }.getOrElse { ex ->
+            CaptionsGenerateResult.Error(ex.message ?: "Online caption transcription failed.")
+        }
+    }
+
+    private fun uploadAudioForTranscription(
+        baseUrl: String,
+        apiKey: String,
+        session: SupabaseSession,
+        audioFile: File,
+        projectId: String,
+    ): String? {
+        val buckets = discoverUploadBuckets(baseUrl, apiKey, session.accessToken)
+        val ext = audioFile.extension.lowercase(Locale.US).ifBlank { "wav" }
+        val mime = when (ext) {
+            "m4a", "mp4" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "ogg" -> "audio/ogg"
+            else -> "audio/wav"
+        }
+        val safeProj = projectId.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "project" }
+        val objectPath = "${session.profile.userId}/captions/${safeProj}/voiceover_${System.currentTimeMillis()}.$ext"
+        val encodedPath = objectPath.split('/').joinToString("/") { seg ->
+            URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+        }
+
+        for (bucket in buckets) {
+            val encodedBucket = URLEncoder.encode(bucket, "UTF-8").replace("+", "%20")
+            val uploadUrl = "$baseUrl/storage/v1/object/$encodedBucket/$encodedPath"
+            val code = uploadFileBinary(
+                url = uploadUrl,
+                apiKey = apiKey,
+                bearer = session.accessToken,
+                contentType = mime,
+                file = audioFile,
+            )
+            if (code in 200..299) {
+                val signed = createSignedStorageUrl(baseUrl, apiKey, session.accessToken, encodedBucket, encodedPath)
+                if (signed != null) return signed
+                return "$baseUrl/storage/v1/object/public/$encodedBucket/$encodedPath"
+            }
+        }
+        return null
+    }
+
+    private fun discoverUploadBuckets(baseUrl: String, apiKey: String, bearer: String): List<String> {
+        val preferred = listOf(
+            "caption-audio",
+            "captions",
+            "voiceovers",
+            "audio",
+            "media",
+            "uploads",
+            "videos",
+            "transcriptions",
+            "projects",
+            "assets",
+        )
+        val discovered = runCatching {
+            val res = request(
+                method = "GET",
+                url = "$baseUrl/storage/v1/bucket",
+                apiKey = apiKey,
+                bearer = bearer,
+                body = null,
+            )
+            if (res.code !in 200..299) return@runCatching emptyList<String>()
+            val arr = JSONArray(res.body.trim())
+            val names = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val n = obj.optString("id", "").ifBlank { obj.optString("name", "") }.trim()
+                if (n.isNotEmpty() && !n.equals("voice-samples", ignoreCase = true)) {
+                    names += n
+                }
+            }
+            names
+        }.getOrDefault(emptyList())
+
+        val rankedDiscovered = discovered.sortedBy { name ->
+            val l = name.lowercase(Locale.US)
+            when {
+                "caption" in l || "transcrib" in l -> 0
+                "voiceover" in l || "audio" in l -> 1
+                "media" in l || "upload" in l -> 2
+                else -> 3
+            }
+        }
+        return (rankedDiscovered + preferred).distinct()
+    }
+
+    private fun createSignedStorageUrl(
+        baseUrl: String,
+        apiKey: String,
+        bearer: String,
+        encodedBucket: String,
+        encodedPath: String,
+    ): String? {
+        val signEndpoint = "$baseUrl/storage/v1/object/sign/$encodedBucket/$encodedPath"
+        val res = runCatching {
+            request(
+                method = "POST",
+                url = signEndpoint,
+                apiKey = apiKey,
+                bearer = bearer,
+                body = JSONObject().put("expiresIn", 3600).toString(),
+            )
+        }.getOrNull() ?: return null
+        if (res.code !in 200..299) return null
+        val obj = runCatching { JSONObject(res.body.trim()) }.getOrNull() ?: return null
+        val raw = obj.optString("signedURL", "").ifBlank { obj.optString("signedUrl", "") }.trim()
+        if (raw.isEmpty()) return null
+        return resolveSignedStorageUrl(baseUrl, raw)
+    }
+
+    private fun uploadFileBinary(
+        url: String,
+        apiKey: String,
+        bearer: String,
+        contentType: String,
+        file: File,
+    ): Int = runCatching {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 90_000
+            doOutput = true
+            setFixedLengthStreamingMode(file.length())
+            setRequestProperty("apikey", apiKey)
+            setRequestProperty("Authorization", "Bearer $bearer")
+            setRequestProperty("Content-Type", contentType)
+            setRequestProperty("x-upsert", "true")
+        }
+        try {
+            file.inputStream().use { input ->
+                conn.outputStream.use { output -> input.copyTo(output, 16_384) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            runCatching { stream?.use { it.readBytes() } }
+            code
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrDefault(-1)
+
     private data class ResolvedAudio(
         val audioBytes: ByteArray,
         val extension: String,
@@ -846,11 +1090,12 @@ class SupabaseService(context: Context) {
         apiKey: String,
         bearer: String,
         body: String?,
+        readTimeoutMs: Int = 20_000,
     ): HttpResponse {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 12_000
-            readTimeout = 20_000
+            readTimeout = readTimeoutMs
             setRequestProperty("apikey", apiKey)
             setRequestProperty("Authorization", "Bearer $bearer")
             setRequestProperty("Accept", "application/json")
@@ -1243,6 +1488,196 @@ class SupabaseService(context: Context) {
                 }
             }
             return clean.substringBefore('T')
+        }
+
+        internal fun resolveSignedStorageUrl(baseUrl: String, rawSigned: String): String {
+            val cleanBase = baseUrl.trim().trimEnd('/')
+            val raw = rawSigned.trim()
+            return when {
+                raw.startsWith("http://", true) || raw.startsWith("https://", true) -> raw
+                raw.startsWith("/storage/v1") -> "$cleanBase$raw"
+                raw.startsWith("/") -> "$cleanBase/storage/v1$raw"
+                else -> "$cleanBase/storage/v1/$raw"
+            }
+        }
+
+        fun parseWhisperCaptionsJson(
+            body: String,
+            fallbackLanguage: String = "en",
+            fallbackDurationSec: Double = 0.0,
+            projectId: String = "",
+            audioAssetId: String = "",
+        ): TranscriptData? {
+            val trimmed = body.trim()
+            if (trimmed.isEmpty()) return null
+            val rootObj: JSONObject = when {
+                trimmed.startsWith("[") -> {
+                    val arr = runCatching { JSONArray(trimmed) }.getOrNull() ?: return null
+                    if (arr.length() == 0) return null
+                    arr.optJSONObject(0) ?: return null
+                }
+                else -> runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+            }
+
+            // Unwrap nested envelopes such as {"caption": {...}}, {"data": {...}}, {"result": {...}}
+            val payload = listOf("caption", "captions", "transcription", "result", "data", "whisperx")
+                .firstNotNullOfOrNull { key ->
+                    when (val child = rootObj.opt(key)) {
+                        is JSONObject -> child
+                        is JSONArray -> child.optJSONObject(0)
+                        else -> null
+                    }
+                } ?: rootObj
+
+            if (payload.optBoolean("error", false) && !payload.has("segments")) return null
+
+            fun optArray(obj: JSONObject, vararg keys: String): JSONArray? {
+                for (k in keys) {
+                    if (!obj.has(k) || obj.isNull(k)) continue
+                    when (val v = obj.opt(k)) {
+                        is JSONArray -> return v
+                        is String -> {
+                            val s = v.trim()
+                            if (s.startsWith("[")) {
+                                runCatching { JSONArray(s) }.getOrNull()?.let { return it }
+                            }
+                        }
+                    }
+                }
+                return null
+            }
+
+            fun parseDoubleOpt(obj: JSONObject, vararg keys: String): Double? {
+                for (k in keys) {
+                    if (!obj.has(k) || obj.isNull(k)) continue
+                    val d = obj.optDouble(k, Double.NaN)
+                    if (d.isFinite()) return if (k.endsWith("_ms", true)) d / 1000.0 else d
+                }
+                return null
+            }
+
+            fun parseWordList(arr: JSONArray?, fallbackStart: Double, fallbackEnd: Double): List<TranscriptWord> {
+                if (arr == null || arr.length() == 0) return emptyList()
+                val raw = mutableListOf<Triple<String, Double?, Double?>>()
+                for (i in 0 until arr.length()) {
+                    val jw = arr.optJSONObject(i) ?: continue
+                    val token = jw.optString("word", "")
+                        .ifBlank { jw.optString("text", "") }
+                        .ifBlank { jw.optString("token", "") }
+                        .trim()
+                    if (token.isEmpty()) continue
+                    val s = parseDoubleOpt(jw, "start", "startSec", "start_sec", "start_seconds", "start_ms")
+                    val e = parseDoubleOpt(jw, "end", "endSec", "end_sec", "end_seconds", "end_ms")
+                    raw += Triple(token, s, e)
+                }
+                if (raw.isEmpty()) return emptyList()
+
+                // Interpolate any unaligned tokens (e.g. numerals/punctuation without alignment timestamps in WhisperX)
+                val out = ArrayList<TranscriptWord>(raw.size)
+                var prevEnd = fallbackStart.coerceAtLeast(0.0)
+                for (i in raw.indices) {
+                    val (token, sOpt, eOpt) = raw[i]
+                    val nextKnownStart = ((i + 1) until raw.size)
+                        .firstNotNullOfOrNull { idx -> raw[idx].second ?: raw[idx].third }
+                        ?: fallbackEnd.coerceAtLeast(prevEnd + 0.05)
+                    val s = (sOpt ?: prevEnd).coerceAtLeast(0.0)
+                    val defaultDur = ((nextKnownStart - s) / 2.0).coerceIn(0.04, 0.35)
+                    val e = (eOpt ?: (s + defaultDur)).coerceAtLeast(s + 0.01)
+                    out += TranscriptWord(word = token, startSec = s, endSec = e)
+                    prevEnd = e
+                }
+                return out
+            }
+
+            val topLevelWords = parseWordList(
+                optArray(payload, "words", "word_timestamps", "wordTimestamps", "word_segments"),
+                0.0,
+                fallbackDurationSec,
+            )
+
+            val segArr = optArray(payload, "segments", "segment_timestamps", "segmentTimestamps", "chunks")
+            val parsedSegments = mutableListOf<TranscriptSegment>()
+            if (segArr != null) {
+                for (i in 0 until segArr.length()) {
+                    val js = segArr.optJSONObject(i) ?: continue
+                    val rawStart = parseDoubleOpt(js, "start", "startSec", "start_sec", "start_seconds", "start_ms")
+                    val rawEnd = parseDoubleOpt(js, "end", "endSec", "end_sec", "end_seconds", "end_ms")
+                    val nestedWords = parseWordList(
+                        optArray(js, "words", "word_timestamps", "wordTimestamps"),
+                        rawStart ?: 0.0,
+                        rawEnd ?: fallbackDurationSec,
+                    )
+                    val segStart = (rawStart ?: nestedWords.firstOrNull()?.startSec ?: 0.0).coerceAtLeast(0.0)
+                    val segEnd = (rawEnd ?: nestedWords.lastOrNull()?.endSec ?: (segStart + 0.5)).coerceAtLeast(segStart + 0.01)
+                    val segText = js.optString("text", "")
+                        .ifBlank { nestedWords.joinToString(" ") { it.word } }
+                        .trim()
+                    if (segText.isEmpty() && nestedWords.isEmpty()) continue
+
+                    val segWords = if (nestedWords.isNotEmpty()) {
+                        nestedWords
+                    } else {
+                        topLevelWords.filter { it.endSec > segStart - 0.02 && it.startSec < segEnd + 0.02 }
+                    }
+                    parsedSegments += TranscriptSegment(
+                        startSec = segStart,
+                        endSec = segEnd,
+                        text = segText,
+                        words = segWords,
+                    )
+                }
+            }
+
+            if (parsedSegments.isEmpty() && topLevelWords.isNotEmpty()) {
+                val segText = payload.optString("full_transcript", "")
+                    .ifBlank { payload.optString("transcript", "") }
+                    .ifBlank { payload.optString("text", "") }
+                    .ifBlank { topLevelWords.joinToString(" ") { it.word } }
+                    .trim()
+                parsedSegments += TranscriptSegment(
+                    startSec = topLevelWords.first().startSec,
+                    endSec = topLevelWords.last().endSec,
+                    text = segText,
+                    words = topLevelWords,
+                )
+            }
+
+            val fullText = payload.optString("full_transcript", "")
+                .ifBlank { payload.optString("fullTranscript", "") }
+                .ifBlank { payload.optString("transcript", "") }
+                .ifBlank { payload.optString("text", "") }
+                .ifBlank { parsedSegments.joinToString(" ") { it.text } }
+                .trim()
+
+            if (parsedSegments.isEmpty() && fullText.isEmpty()) return null
+
+            val lang = payload.optString("language", "")
+                .ifBlank { rootObj.optString("language", "") }
+                .ifBlank { fallbackLanguage }
+                .trim()
+            val dur = parseDoubleOpt(payload, "audio_duration_seconds", "audioDurationSeconds", "duration")
+                ?: fallbackDurationSec
+            val recId = payload.optString("id", "")
+                .ifBlank { rootObj.optString("caption_id", "") }
+                .ifBlank { rootObj.optString("id", "") }
+                .trim()
+                .takeIf { it.isNotEmpty() && !it.equals("null", true) }
+            val resolvedProj = payload.optString("project_id", "")
+                .ifBlank { payload.optString("projectId", "") }
+                .ifBlank { projectId }
+            val resolvedAsset = payload.optString("audio_asset_id", "")
+                .ifBlank { payload.optString("audioAssetId", "") }
+                .ifBlank { audioAssetId }
+
+            return TranscriptData(
+                language = lang,
+                fullTranscript = fullText,
+                audioDurationSeconds = dur.coerceAtLeast(parsedSegments.lastOrNull()?.endSec ?: 0.0),
+                projectId = resolvedProj,
+                audioAssetId = resolvedAsset,
+                captionRecordId = recId,
+                segments = parsedSegments,
+            )
         }
 
         internal fun parseErrorMessage(body: String, code: Int): String {
