@@ -16,13 +16,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import boostlyte.vydra.VydraApplication
 import boostlyte.vydra.cloud.AccountState
+import boostlyte.vydra.cloud.AppUpdateInfo
+import boostlyte.vydra.cloud.AppUpdateService
 import boostlyte.vydra.cloud.SupabaseAuthResult
 import boostlyte.vydra.cloud.SupabaseProfileResult
 import boostlyte.vydra.cloud.SupabaseService
+import boostlyte.vydra.cloud.UpdateCheckResult
+import boostlyte.vydra.cloud.UpdateDownloadResult
+import boostlyte.vydra.cloud.UpdateRequirement
 import boostlyte.vydra.cloud.UserProfile
 import boostlyte.vydra.core.ExportQuality
 import boostlyte.vydra.core.ExportSettings
@@ -45,7 +51,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** The screens. */
-enum class Screen { Home, Editor, Export, Settings, About, Licences }
+enum class Screen { Home, Editor, Export, Settings, About, Licences, BuyCredit }
 
 /** How a new project starts. */
 enum class NewProject { PhotoLibrary, Files, Folder, Blank, ExtractAudio }
@@ -60,6 +66,22 @@ sealed interface ExportPhase {
     data class Done(val uri: Uri, val path: String, val savedToGallery: Boolean = true) : ExportPhase
     data class Failed(val message: String) : ExportPhase
 }
+
+/** In-app update check and download state. */
+data class AppUpdateUiState(
+    val checking: Boolean = false,
+    val mandatoryUpdate: AppUpdateInfo? = null,
+    val optionalUpdate: AppUpdateInfo? = null,
+    val upToDateNotice: Boolean = false,
+    val lastCheckedUpToDate: Boolean = false,
+    val checkError: String? = null,
+    val downloading: Boolean = false,
+    val downloadProgress: Float? = null,
+    val downloadError: String? = null,
+    val downloadedApk: File? = null,
+    val browserFallbackUrl: String? = null,
+    val awaitingInstallPermission: Boolean = false,
+)
 
 /**
  * All of the app's state: the screen, the projects on Home, the open editor and the export. The
@@ -103,7 +125,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
     val shareRequests = Channel<Uri>(Channel.BUFFERED)
     private var askedLegacyStorage = false
 
-    val appVersion: String = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull() ?: ""
+    private val packageInfo = runCatching { app.packageManager.getPackageInfo(app.packageName, 0) }.getOrNull()
+    val appVersion: String = packageInfo?.versionName ?: ""
+    val appVersionCode: Long = packageInfo?.let { PackageInfoCompat.getLongVersionCode(it) } ?: 1L
+
+    var updateUi by mutableStateOf(AppUpdateUiState())
+        private set
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -114,7 +143,144 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
             if (supabase.currentSession() != null) {
                 refreshAccountProfile(silent = true)
             }
+            checkForUpdates(silent = true)
         }
+    }
+
+    fun checkForUpdates(silent: Boolean = false) {
+        if (updateUi.checking || updateUi.downloading) return
+        updateCheckJob?.cancel()
+        updateUi = updateUi.copy(
+            checking = true,
+            checkError = null,
+            upToDateNotice = false,
+        )
+        updateCheckJob = viewModelScope.launch {
+            when (val res = AppUpdateService.checkForUpdate(appVersionCode)) {
+                is UpdateCheckResult.Success -> {
+                    when (res.requirement) {
+                        UpdateRequirement.MANDATORY -> {
+                            editor?.stop()
+                            updateUi = updateUi.copy(
+                                checking = false,
+                                mandatoryUpdate = res.info,
+                                optionalUpdate = null,
+                                upToDateNotice = false,
+                                lastCheckedUpToDate = false,
+                                checkError = null,
+                                downloadedApk = null,
+                                downloadError = null,
+                                awaitingInstallPermission = false,
+                            )
+                        }
+                        UpdateRequirement.AVAILABLE -> {
+                            updateUi = updateUi.copy(
+                                checking = false,
+                                optionalUpdate = if (!silent || updateUi.mandatoryUpdate == null) res.info else null,
+                                upToDateNotice = false,
+                                lastCheckedUpToDate = false,
+                                checkError = null,
+                                downloadedApk = null,
+                                downloadError = null,
+                                awaitingInstallPermission = false,
+                            )
+                        }
+                        UpdateRequirement.UP_TO_DATE -> {
+                            updateUi = updateUi.copy(
+                                checking = false,
+                                optionalUpdate = null,
+                                upToDateNotice = !silent,
+                                lastCheckedUpToDate = true,
+                                checkError = null,
+                            )
+                        }
+                    }
+                }
+                is UpdateCheckResult.Error -> {
+                    updateUi = updateUi.copy(
+                        checking = false,
+                        checkError = if (silent) null else res.message,
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissOptionalUpdate() {
+        if (updateUi.mandatoryUpdate != null) return
+        updateDownloadJob?.cancel()
+        updateUi = updateUi.copy(
+            optionalUpdate = null,
+            upToDateNotice = false,
+            checkError = null,
+            downloading = false,
+            downloadProgress = null,
+            downloadError = null,
+            browserFallbackUrl = null,
+            awaitingInstallPermission = false,
+        )
+    }
+
+    fun startUpdateDownload(onApkReady: (File) -> Unit, onBrowserFallback: (String) -> Unit) {
+        val info = updateUi.mandatoryUpdate ?: updateUi.optionalUpdate ?: return
+        if (updateUi.downloading) return
+        val existingApk = updateUi.downloadedApk
+        if (existingApk != null && existingApk.isFile && existingApk.length() > 0L) {
+            onApkReady(existingApk)
+            return
+        }
+        val updatesDir = File(getApplication<Application>().cacheDir, "updates")
+        updateUi = updateUi.copy(
+            downloading = true,
+            downloadProgress = null,
+            downloadError = null,
+            browserFallbackUrl = null,
+            awaitingInstallPermission = false,
+        )
+        updateDownloadJob = viewModelScope.launch {
+            when (
+                val res = AppUpdateService.downloadUpdatePackage(
+                    apkUrl = info.apkUrl,
+                    targetDir = updatesDir,
+                    onProgress = { progress ->
+                        updateUi = updateUi.copy(downloadProgress = progress)
+                    },
+                )
+            ) {
+                is UpdateDownloadResult.ApkReady -> {
+                    updateUi = updateUi.copy(
+                        downloading = false,
+                        downloadProgress = 1f,
+                        downloadedApk = res.file,
+                        downloadError = null,
+                    )
+                    onApkReady(res.file)
+                }
+                is UpdateDownloadResult.BrowserFallback -> {
+                    updateUi = updateUi.copy(
+                        downloading = false,
+                        downloadProgress = null,
+                        browserFallbackUrl = res.url,
+                        downloadError = null,
+                    )
+                    onBrowserFallback(res.url)
+                }
+                is UpdateDownloadResult.Error -> {
+                    updateUi = updateUi.copy(
+                        downloading = false,
+                        downloadProgress = null,
+                        downloadError = res.message,
+                    )
+                }
+            }
+        }
+    }
+
+    fun setAwaitingInstallPermission(waiting: Boolean, errorMessage: String? = null) {
+        updateUi = updateUi.copy(
+            awaitingInstallPermission = waiting,
+            downloadError = errorMessage ?: updateUi.downloadError,
+        )
     }
 
     fun refreshProjects() {
@@ -322,6 +488,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         screen = when (screen) {
             Screen.About -> Screen.Settings
             Screen.Licences -> Screen.About
+            Screen.BuyCredit -> Screen.Settings
             Screen.Settings -> Screen.Home
             Screen.Export -> if (editor != null) Screen.Editor else Screen.Home
             else -> Screen.Home

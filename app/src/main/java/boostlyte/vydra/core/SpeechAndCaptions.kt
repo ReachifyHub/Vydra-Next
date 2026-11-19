@@ -176,14 +176,22 @@ object SpeechAndCaptions {
     }
 
     data class PreparedCaptionAudio(
+        val uploadPathOrUri: String,
         val durationSeconds: Double,
         val audioAssetId: String,
+        val shouldDeleteUploadFile: Boolean = true,
+        val mimeHint: String? = null,
+    )
+
+    private val DIRECT_UPLOAD_COMPRESSED_EXTS = setOf(
+        "mp3", "m4a", "mp4", "aac", "ogg", "opus", "webm", "flac", "3gp", "3gpp",
     )
 
     fun prepareTimelineAudioForCaptions(
         store: ProjectStore,
         projectId: String,
         outWavFile: File,
+        forceWav: Boolean = false,
     ): PreparedCaptionAudio {
         val snapCopy = store.snapshot.copyDeep()
         val audibleClips = mutableListOf<ClipRecord>()
@@ -216,6 +224,49 @@ object SpeechAndCaptions {
         } else {
             "timeline_${projectId.ifBlank { "default" }}"
         }
+        val durationSec = audibleEndTicks.toDouble() / TPS.toDouble()
+
+        // Fast-path: if there is a single unedited, un-trimmed, un-offset audio clip in a bucket-supported format,
+        // upload the source audio directly (preserving .m4a / .mp3 / .wav / content:// URI handling).
+        if (!forceWav && audibleClips.size == 1) {
+            val c = audibleClips[0]
+            val item = snapCopy.items[c.itemId]
+            val frameTol = snapCopy.frameDuration().coerceAtLeast(1L) * 2L
+            val isUneditedSingleClip = c.kind == ClipKind.AUDIO &&
+                item != null &&
+                c.start <= frameTol &&
+                c.sourceIn == 0L &&
+                kotlin.math.abs(c.speed - 1.0) < 0.01 &&
+                c.fadeIn == 0L &&
+                c.fadeOut == 0L &&
+                (item.durationTicks <= 0L || c.duration >= item.durationTicks - frameTol)
+            if (isUneditedSingleClip && item != null) {
+                val path = item.path.trim()
+                if (path.startsWith("content://", ignoreCase = true)) {
+                    return PreparedCaptionAudio(
+                        uploadPathOrUri = path,
+                        durationSeconds = durationSec,
+                        audioAssetId = assetId,
+                        shouldDeleteUploadFile = false,
+                    )
+                }
+                val srcFile = File(path)
+                val ext = srcFile.extension.lowercase()
+                val sizeBytes = if (srcFile.isFile) srcFile.length() else 0L
+                val canUploadDirect = srcFile.isFile && srcFile.canRead() && sizeBytes > 0L && (
+                    (ext in DIRECT_UPLOAD_COMPRESSED_EXTS && sizeBytes <= 45L * 1024L * 1024L) ||
+                        (ext == "wav" && sizeBytes <= 20L * 1024L * 1024L)
+                    )
+                if (canUploadDirect) {
+                    return PreparedCaptionAudio(
+                        uploadPathOrUri = srcFile.absolutePath,
+                        durationSeconds = durationSec,
+                        audioAssetId = assetId,
+                        shouldDeleteUploadFile = false,
+                    )
+                }
+            }
+        }
 
         val targetRate = 16_000
         snapCopy.sampleRate = targetRate
@@ -235,10 +286,12 @@ object SpeechAndCaptions {
             throw MobileException("No audible speech or sound was found on the timeline.")
         }
 
-        val durationSec = audibleEndTicks.toDouble() / TPS.toDouble()
         return PreparedCaptionAudio(
+            uploadPathOrUri = outWavFile.absolutePath,
             durationSeconds = durationSec,
             audioAssetId = assetId,
+            shouldDeleteUploadFile = true,
+            mimeHint = "audio/wav",
         )
     }
 

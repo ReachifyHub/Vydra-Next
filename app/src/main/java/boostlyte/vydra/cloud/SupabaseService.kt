@@ -2,7 +2,10 @@ package boostlyte.vydra.cloud
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Base64
+import android.util.Log
 import boostlyte.vydra.BuildConfig
 import boostlyte.vydra.core.TranscriptData
 import boostlyte.vydra.core.TranscriptSegment
@@ -17,7 +20,10 @@ import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -113,7 +119,10 @@ sealed interface TtsGenerateResult {
 sealed interface CaptionsGenerateResult {
     data class Success(val transcript: TranscriptData) : CaptionsGenerateResult
     data class AuthRequired(val message: String) : CaptionsGenerateResult
-    data class Error(val message: String) : CaptionsGenerateResult
+    data class Error(
+        val message: String,
+        val canFallbackToWav: Boolean = false,
+    ) : CaptionsGenerateResult
 }
 
 private data class HttpResponse(val code: Int, val body: String)
@@ -125,8 +134,9 @@ private data class BinaryHttpResponse(
 )
 
 class SupabaseService(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun configStatus(): SupabaseConfigStatus =
         parseConfigStatus(BuildConfig.SUPABASE_URL, BuildConfig.SUPABASE_PUBLISHABLE_KEY)
@@ -687,18 +697,31 @@ class SupabaseService(context: Context) {
         }
     }
 
+    private data class PreparedUploadAudio(
+        val file: File,
+        val mimeType: String,
+        val extension: String,
+        val shouldDeleteTempFile: Boolean,
+    )
+
+    private sealed interface StorageUploadOutcome {
+        data class Success(val signedUrl: String, val objectPath: String) : StorageUploadOutcome
+        data class Failure(val message: String, val authFailed: Boolean = false) : StorageUploadOutcome
+    }
+
     /**
-     * Uploads [audioFile] to Supabase Storage to obtain an accessible [audioUrl] and invokes
-     * the existing `transcribe-whisper` Edge Function (WhisperX + `video_captions`).
-     * Captions are FREE: never deducts transcription credits.
+     * Resolves a local file or `content://` URI to a local temporary file, determines the real audio
+     * MIME type and extension, uploads to the private `"transcription-uploads"` bucket (no upsert,
+     * unique path per request), creates a signed URL, and invokes `transcribe-whisper` (FREE).
      */
     suspend fun transcribeCaptions(
-        audioFile: File,
+        audioPathOrUri: String,
         audioDurationSeconds: Double,
         projectId: String,
         audioAssetId: String,
         language: String = "auto",
-        model: String = "whisper-small",
+        model: String = "",
+        mimeHint: String? = null,
         isCancelled: () -> Boolean = { false },
         onStage: (Double, String) -> Unit = { _, _ -> },
     ): CaptionsGenerateResult = withContext(Dispatchers.IO) {
@@ -706,189 +729,496 @@ class SupabaseService(context: Context) {
         if (!status.isConfigured) {
             return@withContext CaptionsGenerateResult.Error("Supabase is not configured.")
         }
-        if (!audioFile.isFile || audioFile.length() == 0L) {
-            return@withContext CaptionsGenerateResult.Error("Prepared voiceover audio file is missing or empty.")
-        }
         val key = BuildConfig.SUPABASE_PUBLISHABLE_KEY.trim()
-        val existing = currentSession()
-            ?: return@withContext CaptionsGenerateResult.AuthRequired("Sign in in Settings to generate captions.")
+        val existing = currentSession() ?: run {
+            logCaptionDiagnostic(
+                level = Log.ERROR,
+                message = "Storage authentication failed: no local Supabase session exists",
+                httpStatus = null,
+                errorCode = "no_session",
+                errorMessage = "User is not signed in",
+                uploadPath = "",
+                mimeType = mimeHint.orEmpty(),
+                fileSizeBytes = 0L,
+                hasAuthSession = false,
+                upsert = false,
+            )
+            return@withContext CaptionsGenerateResult.AuthRequired("Storage authentication failed: Sign in in Settings to generate captions.")
+        }
         val session = ensureFreshSession(status.url, key, existing) ?: run {
             clearLocalSession()
-            return@withContext CaptionsGenerateResult.AuthRequired("Session expired. Please sign in again.")
-        }
-        if (isCancelled()) return@withContext CaptionsGenerateResult.Error("cancelled")
-
-        onStage(0.28, "Uploading audio for captions…")
-        val uploadedUrl = uploadAudioForTranscription(
-            baseUrl = status.url,
-            apiKey = key,
-            session = session,
-            audioFile = audioFile,
-            projectId = projectId,
-        ) ?: return@withContext CaptionsGenerateResult.Error(
-            "Could not upload voiceover audio to Supabase Storage. Check your connection and storage bucket permissions."
-        )
-        if (isCancelled()) return@withContext CaptionsGenerateResult.Error("cancelled")
-
-        onStage(0.50, "Transcribing with WhisperX…")
-        val cleanLang = language.trim().lowercase(Locale.US)
-        val bodyObj = JSONObject()
-            .put("audioUrl", uploadedUrl)
-            .put("audioDurationSeconds", audioDurationSeconds.coerceAtLeast(0.1))
-            .put("projectId", projectId)
-            .put("audioAssetId", audioAssetId)
-        if (cleanLang.isNotEmpty() && cleanLang != "auto" && cleanLang != "detect") {
-            bodyObj.put("language", cleanLang)
-        }
-        if (model.isNotBlank()) {
-            bodyObj.put("speechModel", if (model == "whisper-base") "faster" else "more_accurate")
-        }
-
-        runCatching {
-            val res = request(
-                method = "POST",
-                url = "${status.url}/functions/v1/transcribe-whisper",
-                apiKey = key,
-                bearer = session.accessToken,
-                body = bodyObj.toString(),
-                readTimeoutMs = 180_000,
+            logCaptionDiagnostic(
+                level = Log.ERROR,
+                message = "Storage authentication failed: session expired and could not be refreshed",
+                httpStatus = 401,
+                errorCode = "session_expired",
+                errorMessage = "Session expired",
+                uploadPath = "",
+                mimeType = mimeHint.orEmpty(),
+                fileSizeBytes = 0L,
+                hasAuthSession = false,
+                upsert = false,
             )
-            if (isCancelled()) return@runCatching CaptionsGenerateResult.Error("cancelled")
-            when {
-                res.code == 401 || res.code == 403 -> {
-                    CaptionsGenerateResult.AuthRequired("Please sign in again to generate captions.")
-                }
-                res.code in 200..299 -> {
-                    val parsed = parseWhisperCaptionsJson(
-                        body = res.body,
-                        fallbackLanguage = if (cleanLang.isEmpty() || cleanLang == "auto") "en" else cleanLang,
-                        fallbackDurationSec = audioDurationSeconds,
+            return@withContext CaptionsGenerateResult.AuthRequired("Storage authentication failed: Session expired. Please sign in again.")
+        }
+        if (isCancelled()) return@withContext CaptionsGenerateResult.Error("cancelled")
+
+        val preparedResult = prepareAudioForCaptionUpload(audioPathOrUri, mimeHint)
+        val prepared = preparedResult.getOrElse { ex ->
+            val msg = ex.message ?: "Audio URI could not be read."
+            logCaptionDiagnostic(
+                level = Log.ERROR,
+                message = msg,
+                httpStatus = null,
+                errorCode = "audio_prepare_failed",
+                errorMessage = msg,
+                uploadPath = "",
+                mimeType = mimeHint.orEmpty(),
+                fileSizeBytes = 0L,
+                hasAuthSession = session.accessToken.isNotBlank(),
+                upsert = false,
+            )
+            return@withContext CaptionsGenerateResult.Error(msg)
+        }
+
+        try {
+            if (isCancelled()) return@withContext CaptionsGenerateResult.Error("cancelled")
+            onStage(0.28, "Uploading audio for captions…")
+
+            var activeSession = session
+            var uploadOutcome = uploadAudioAndSignForTranscription(
+                baseUrl = status.url,
+                apiKey = key,
+                session = activeSession,
+                prepared = prepared,
+                projectId = projectId,
+            )
+
+            // Retry once with refreshed token if Storage returned 401/expired JWT
+            if (uploadOutcome is StorageUploadOutcome.Failure && uploadOutcome.authFailed) {
+                val refreshed = forceRefreshSession(status.url, key, activeSession)
+                if (refreshed != null) {
+                    activeSession = refreshed
+                    uploadOutcome = uploadAudioAndSignForTranscription(
+                        baseUrl = status.url,
+                        apiKey = key,
+                        session = activeSession,
+                        prepared = prepared,
                         projectId = projectId,
-                        audioAssetId = audioAssetId,
                     )
-                    if (parsed == null || (parsed.segments.isEmpty() && parsed.fullTranscript.isBlank())) {
-                        CaptionsGenerateResult.Error("WhisperX returned no spoken speech or valid timestamps.")
-                    } else {
-                        CaptionsGenerateResult.Success(parsed)
-                    }
-                }
-                else -> {
-                    CaptionsGenerateResult.Error(parseErrorMessage(res.body, res.code))
                 }
             }
-        }.getOrElse { ex ->
-            CaptionsGenerateResult.Error(ex.message ?: "Online caption transcription failed.")
+
+            val (signedAudioUrl, uploadedPath) = when (uploadOutcome) {
+                is StorageUploadOutcome.Success -> uploadOutcome.signedUrl to uploadOutcome.objectPath
+                is StorageUploadOutcome.Failure -> {
+                    if (uploadOutcome.authFailed) {
+                        return@withContext CaptionsGenerateResult.AuthRequired(uploadOutcome.message)
+                    }
+                    return@withContext CaptionsGenerateResult.Error(uploadOutcome.message)
+                }
+            }
+
+            if (isCancelled()) return@withContext CaptionsGenerateResult.Error("cancelled")
+            onStage(0.50, "Transcribing with WhisperX…")
+
+            val cleanLang = language.trim().lowercase(Locale.US)
+            val bodyObj = JSONObject()
+                .put("audioUrl", signedAudioUrl)
+                .put("audioDurationSeconds", audioDurationSeconds.coerceAtLeast(0.1))
+                .put("projectId", projectId)
+                .put("audioAssetId", audioAssetId)
+            if (cleanLang.isNotEmpty() && cleanLang != "auto" && cleanLang != "detect") {
+                bodyObj.put("language", cleanLang)
+            }
+            if (model.isNotBlank()) {
+                bodyObj.put("speechModel", if (model == "whisper-base") "faster" else "more_accurate")
+            }
+
+            val payloadJson = bodyObj.toString()
+            val retryDelaysMs = longArrayOf(2_500L, 4_000L)
+
+            runCatching {
+                var res = request(
+                    method = "POST",
+                    url = "${status.url}/functions/v1/transcribe-whisper",
+                    apiKey = key,
+                    bearer = activeSession.accessToken,
+                    body = payloadJson,
+                    readTimeoutMs = 180_000,
+                )
+                for ((attemptIdx, backoffMs) in retryDelaysMs.withIndex()) {
+                    if (isCancelled()) return@runCatching CaptionsGenerateResult.Error("cancelled")
+                    if (res.code !in setOf(502, 503, 504)) break
+                    val providerStatus = parseProviderStatusInt(res.body)
+                    if (providerStatus != null && providerStatus in 400..499 && providerStatus != 429) {
+                        break
+                    }
+                    onStage(
+                        0.55 + attemptIdx * 0.08,
+                        if (attemptIdx == 0) "Waking transcription service…" else "Retrying WhisperX…",
+                    )
+                    delay(backoffMs)
+                    if (isCancelled()) return@runCatching CaptionsGenerateResult.Error("cancelled")
+                    res = request(
+                        method = "POST",
+                        url = "${status.url}/functions/v1/transcribe-whisper",
+                        apiKey = key,
+                        bearer = activeSession.accessToken,
+                        body = payloadJson,
+                        readTimeoutMs = 180_000,
+                    )
+                }
+
+                if (isCancelled()) return@runCatching CaptionsGenerateResult.Error("cancelled")
+                when {
+                    res.code == 401 || res.code == 403 -> {
+                        val (errCode, errMsg) = parseSupabaseStorageError(res.code, res.body)
+                        logCaptionDiagnostic(
+                            level = Log.ERROR,
+                            message = "WhisperX Edge Function auth failed",
+                            httpStatus = res.code,
+                            errorCode = errCode,
+                            errorMessage = errMsg,
+                            uploadPath = uploadedPath,
+                            mimeType = prepared.mimeType,
+                            fileSizeBytes = prepared.file.length(),
+                            hasAuthSession = activeSession.accessToken.isNotBlank(),
+                            upsert = false,
+                        )
+                        CaptionsGenerateResult.AuthRequired("Storage authentication failed: Please sign in again to generate captions.")
+                    }
+                    res.code in 200..299 -> {
+                        val parsed = parseWhisperCaptionsJson(
+                            body = res.body,
+                            fallbackLanguage = if (cleanLang.isEmpty() || cleanLang == "auto") "en" else cleanLang,
+                            fallbackDurationSec = audioDurationSeconds,
+                            projectId = projectId,
+                            audioAssetId = audioAssetId,
+                        )
+                        if (parsed == null || (parsed.segments.isEmpty() && parsed.fullTranscript.isBlank())) {
+                            CaptionsGenerateResult.Error("WhisperX request failed: No spoken speech or valid timestamps were returned.")
+                        } else {
+                            CaptionsGenerateResult.Success(parsed)
+                        }
+                    }
+                    else -> {
+                        val (errCode, errMsg) = parseSupabaseStorageError(res.code, res.body)
+                        val signedPathPrefix = signedAudioUrl.substringBefore('?')
+                        val diagMsg = buildString {
+                            append(errMsg)
+                            append(" | signedUrlPrefix=").append(signedPathPrefix)
+                            if (res.body.isNotBlank()) {
+                                append(" | raw=").append(res.body.trim().take(300))
+                            }
+                        }
+                        val categorized = classifyStorageFailure(
+                            stage = "WHISPERX",
+                            httpCode = res.code,
+                            supabaseErrorCode = errCode,
+                            supabaseErrorMessage = errMsg,
+                            fallbackDetail = "HTTP ${res.code}",
+                        )
+                        logCaptionDiagnostic(
+                            level = Log.ERROR,
+                            message = categorized,
+                            httpStatus = res.code,
+                            errorCode = errCode,
+                            errorMessage = diagMsg,
+                            uploadPath = uploadedPath,
+                            mimeType = prepared.mimeType,
+                            fileSizeBytes = prepared.file.length(),
+                            hasAuthSession = activeSession.accessToken.isNotBlank(),
+                            upsert = false,
+                        )
+                        val providerStatus = parseProviderStatusInt(res.body)
+                        CaptionsGenerateResult.Error(
+                            message = categorized,
+                            canFallbackToWav = prepared.extension != "wav" && providerStatus !in setOf(401, 403),
+                        )
+                    }
+                }
+            }.getOrElse { ex ->
+                if (ex is CancellationException) throw ex
+                val detail = ex.message ?: "Network error contacting WhisperX"
+                val categorized = "WhisperX request failed: $detail"
+                logCaptionDiagnostic(
+                    level = Log.ERROR,
+                    message = categorized,
+                    httpStatus = null,
+                    errorCode = ex.javaClass.simpleName,
+                    errorMessage = detail,
+                    uploadPath = uploadedPath,
+                    mimeType = prepared.mimeType,
+                    fileSizeBytes = prepared.file.length(),
+                    hasAuthSession = activeSession.accessToken.isNotBlank(),
+                    upsert = false,
+                )
+                CaptionsGenerateResult.Error(categorized)
+            }
+        } finally {
+            if (prepared.shouldDeleteTempFile) {
+                runCatching { prepared.file.delete() }
+            }
         }
     }
 
-    private fun uploadAudioForTranscription(
+    private fun prepareAudioForCaptionUpload(
+        audioPathOrUri: String,
+        mimeHint: String?,
+    ): Result<PreparedUploadAudio> = runCatching {
+        val raw = audioPathOrUri.trim()
+        if (raw.isEmpty()) {
+            throw IllegalArgumentException("Audio URI could not be read: source path is empty.")
+        }
+
+        if (raw.startsWith("content://", ignoreCase = true)) {
+            val uri = Uri.parse(raw)
+            val resolver = appContext.contentResolver
+            val resolverMime = runCatching { resolver.getType(uri) }.getOrNull()
+            val displayName = queryContentDisplayName(uri)
+            val tmpDir = File(appContext.cacheDir, "caption_uploads").apply { mkdirs() }
+            val tempFile = File(tmpDir, "uri_audio_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.tmp")
+            try {
+                resolver.openInputStream(uri)?.use { input ->
+                    tempFile.outputStream().use { output -> input.copyTo(output, 16_384) }
+                } ?: throw IOException("Audio URI could not be read: ContentResolver returned null stream.")
+
+                if (!tempFile.isFile || tempFile.length() == 0L) {
+                    throw IOException("Audio URI could not be read: copied audio stream was empty.")
+                }
+
+                val header = readFileHeader(tempFile, 64)
+                val spec = resolveAudioUploadSpec(
+                    fileNameOrPath = displayName.ifBlank { uri.lastPathSegment.orEmpty() },
+                    contentResolverMime = resolverMime ?: mimeHint,
+                    bytesHeader = header,
+                ) ?: throw IllegalArgumentException(
+                    "Invalid MIME type: Unsupported audio format (${resolverMime ?: displayName.ifBlank { "unknown" }})."
+                )
+
+                val renamed = File(tmpDir, "${tempFile.nameWithoutExtension}.${spec.extension}")
+                val finalFile = if (tempFile.renameTo(renamed)) renamed else tempFile
+                PreparedUploadAudio(
+                    file = finalFile,
+                    mimeType = spec.mimeType,
+                    extension = spec.extension,
+                    shouldDeleteTempFile = true,
+                )
+            } catch (t: Throwable) {
+                runCatching { tempFile.delete() }
+                throw t
+            }
+        } else {
+            val file = File(raw)
+            if (!file.isFile || !file.canRead() || file.length() == 0L) {
+                throw IOException("Audio URI could not be read: prepared voiceover file is missing or empty.")
+            }
+            val header = readFileHeader(file, 64)
+            val spec = resolveAudioUploadSpec(
+                fileNameOrPath = file.name,
+                contentResolverMime = mimeHint,
+                bytesHeader = header,
+            ) ?: throw IllegalArgumentException(
+                "Invalid MIME type: Unsupported audio format (${mimeHint ?: file.extension.ifBlank { "unknown" }})."
+            )
+            PreparedUploadAudio(
+                file = file,
+                mimeType = spec.mimeType,
+                extension = spec.extension,
+                shouldDeleteTempFile = false,
+            )
+        }
+    }
+
+    private fun queryContentDisplayName(uri: Uri): String =
+        runCatching {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull().orEmpty()
+
+    private fun readFileHeader(file: File, maxBytes: Int): ByteArray =
+        runCatching {
+            file.inputStream().use { input ->
+                val buf = ByteArray(maxBytes)
+                val read = input.read(buf)
+                if (read <= 0) ByteArray(0) else if (read == buf.size) buf else buf.copyOf(read)
+            }
+        }.getOrDefault(ByteArray(0))
+
+    private fun uploadAudioAndSignForTranscription(
         baseUrl: String,
         apiKey: String,
         session: SupabaseSession,
-        audioFile: File,
+        prepared: PreparedUploadAudio,
         projectId: String,
-    ): String? {
-        val buckets = discoverUploadBuckets(baseUrl, apiKey, session.accessToken)
-        val ext = audioFile.extension.lowercase(Locale.US).ifBlank { "wav" }
-        val mime = when (ext) {
-            "m4a", "mp4" -> "audio/mp4"
-            "mp3" -> "audio/mpeg"
-            "ogg" -> "audio/ogg"
-            else -> "audio/wav"
-        }
-        val safeProj = projectId.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "project" }
-        val objectPath = "${session.profile.userId}/captions/${safeProj}/voiceover_${System.currentTimeMillis()}.$ext"
+    ): StorageUploadOutcome {
+        val objectPath = buildTranscriptionUploadPath(
+            userId = session.profile.userId,
+            projectId = projectId,
+            extension = prepared.extension,
+        )
         val encodedPath = objectPath.split('/').joinToString("/") { seg ->
             URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
         }
+        val bucket = TRANSCRIPTION_UPLOAD_BUCKET
+        val uploadUrl = "$baseUrl/storage/v1/object/$bucket/$encodedPath"
+        val fileSize = prepared.file.length()
+        val hasAuthSession = session.accessToken.isNotBlank()
+        val useUpsert = false
 
-        for (bucket in buckets) {
-            val encodedBucket = URLEncoder.encode(bucket, "UTF-8").replace("+", "%20")
-            val uploadUrl = "$baseUrl/storage/v1/object/$encodedBucket/$encodedPath"
-            val code = uploadFileBinary(
+        logCaptionDiagnostic(
+            level = Log.INFO,
+            message = "Starting Supabase Storage upload",
+            httpStatus = null,
+            errorCode = null,
+            errorMessage = null,
+            uploadPath = objectPath,
+            mimeType = prepared.mimeType,
+            fileSizeBytes = fileSize,
+            hasAuthSession = hasAuthSession,
+            upsert = useUpsert,
+        )
+
+        val uploadRes = try {
+            uploadFileBinary(
                 url = uploadUrl,
                 apiKey = apiKey,
                 bearer = session.accessToken,
-                contentType = mime,
-                file = audioFile,
+                contentType = prepared.mimeType,
+                file = prepared.file,
+                upsert = useUpsert,
             )
-            if (code in 200..299) {
-                val signed = createSignedStorageUrl(baseUrl, apiKey, session.accessToken, encodedBucket, encodedPath)
-                if (signed != null) return signed
-                return "$baseUrl/storage/v1/object/public/$encodedBucket/$encodedPath"
-            }
-        }
-        return null
-    }
-
-    private fun discoverUploadBuckets(baseUrl: String, apiKey: String, bearer: String): List<String> {
-        val preferred = listOf(
-            "caption-audio",
-            "captions",
-            "voiceovers",
-            "audio",
-            "media",
-            "uploads",
-            "videos",
-            "transcriptions",
-            "projects",
-            "assets",
-        )
-        val discovered = runCatching {
-            val res = request(
-                method = "GET",
-                url = "$baseUrl/storage/v1/bucket",
-                apiKey = apiKey,
-                bearer = bearer,
-                body = null,
+        } catch (ex: IOException) {
+            val detail = ex.message ?: "Network I/O error"
+            logCaptionDiagnostic(
+                level = Log.ERROR,
+                message = "Storage upload threw IOException",
+                httpStatus = null,
+                errorCode = ex.javaClass.simpleName,
+                errorMessage = detail,
+                uploadPath = objectPath,
+                mimeType = prepared.mimeType,
+                fileSizeBytes = fileSize,
+                hasAuthSession = hasAuthSession,
+                upsert = useUpsert,
             )
-            if (res.code !in 200..299) return@runCatching emptyList<String>()
-            val arr = JSONArray(res.body.trim())
-            val names = mutableListOf<String>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val n = obj.optString("id", "").ifBlank { obj.optString("name", "") }.trim()
-                if (n.isNotEmpty() && !n.equals("voice-samples", ignoreCase = true)) {
-                    names += n
-                }
-            }
-            names
-        }.getOrDefault(emptyList())
-
-        val rankedDiscovered = discovered.sortedBy { name ->
-            val l = name.lowercase(Locale.US)
-            when {
-                "caption" in l || "transcrib" in l -> 0
-                "voiceover" in l || "audio" in l -> 1
-                "media" in l || "upload" in l -> 2
-                else -> 3
-            }
+            return StorageUploadOutcome.Failure("Upload failed: $detail")
         }
-        return (rankedDiscovered + preferred).distinct()
-    }
 
-    private fun createSignedStorageUrl(
-        baseUrl: String,
-        apiKey: String,
-        bearer: String,
-        encodedBucket: String,
-        encodedPath: String,
-    ): String? {
-        val signEndpoint = "$baseUrl/storage/v1/object/sign/$encodedBucket/$encodedPath"
-        val res = runCatching {
+        if (uploadRes.code !in 200..299) {
+            val (errCode, errMsg) = parseSupabaseStorageError(uploadRes.code, uploadRes.body)
+            val categorized = classifyStorageFailure(
+                stage = "UPLOAD",
+                httpCode = uploadRes.code,
+                supabaseErrorCode = errCode,
+                supabaseErrorMessage = errMsg,
+                fallbackDetail = "HTTP ${uploadRes.code}",
+            )
+            logCaptionDiagnostic(
+                level = Log.ERROR,
+                message = categorized,
+                httpStatus = uploadRes.code,
+                errorCode = errCode,
+                errorMessage = errMsg,
+                uploadPath = objectPath,
+                mimeType = prepared.mimeType,
+                fileSizeBytes = fileSize,
+                hasAuthSession = hasAuthSession,
+                upsert = useUpsert,
+            )
+            val authFailed = uploadRes.code == 401 ||
+                categorized.startsWith("Storage authentication failed")
+            return StorageUploadOutcome.Failure(categorized, authFailed = authFailed)
+        }
+
+        val signEndpoint = "$baseUrl/storage/v1/object/sign/$bucket/$encodedPath"
+        val signRes = try {
             request(
                 method = "POST",
                 url = signEndpoint,
                 apiKey = apiKey,
-                bearer = bearer,
+                bearer = session.accessToken,
                 body = JSONObject().put("expiresIn", 3600).toString(),
             )
-        }.getOrNull() ?: return null
-        if (res.code !in 200..299) return null
-        val obj = runCatching { JSONObject(res.body.trim()) }.getOrNull() ?: return null
-        val raw = obj.optString("signedURL", "").ifBlank { obj.optString("signedUrl", "") }.trim()
-        if (raw.isEmpty()) return null
-        return resolveSignedStorageUrl(baseUrl, raw)
+        } catch (ex: IOException) {
+            val detail = ex.message ?: "Network I/O error"
+            logCaptionDiagnostic(
+                level = Log.ERROR,
+                message = "Signed URL request threw IOException",
+                httpStatus = null,
+                errorCode = ex.javaClass.simpleName,
+                errorMessage = detail,
+                uploadPath = objectPath,
+                mimeType = prepared.mimeType,
+                fileSizeBytes = fileSize,
+                hasAuthSession = hasAuthSession,
+                upsert = useUpsert,
+            )
+            return StorageUploadOutcome.Failure("Signed URL creation failed: $detail")
+        }
+
+        if (signRes.code !in 200..299) {
+            val (errCode, errMsg) = parseSupabaseStorageError(signRes.code, signRes.body)
+            val categorized = classifyStorageFailure(
+                stage = "SIGN",
+                httpCode = signRes.code,
+                supabaseErrorCode = errCode,
+                supabaseErrorMessage = errMsg,
+                fallbackDetail = "HTTP ${signRes.code}",
+            )
+            logCaptionDiagnostic(
+                level = Log.ERROR,
+                message = categorized,
+                httpStatus = signRes.code,
+                errorCode = errCode,
+                errorMessage = errMsg,
+                uploadPath = objectPath,
+                mimeType = prepared.mimeType,
+                fileSizeBytes = fileSize,
+                hasAuthSession = hasAuthSession,
+                upsert = useUpsert,
+            )
+            return StorageUploadOutcome.Failure(
+                message = categorized,
+                authFailed = signRes.code == 401 || categorized.startsWith("Storage authentication failed"),
+            )
+        }
+
+        val signObj = runCatching { JSONObject(signRes.body.trim()) }.getOrNull()
+        val rawSigned = signObj?.optString("signedURL", "")?.ifBlank { signObj.optString("signedUrl", "") }?.trim().orEmpty()
+        if (rawSigned.isEmpty()) {
+            val errMsg = "Supabase returned an empty signedURL payload."
+            logCaptionDiagnostic(
+                level = Log.ERROR,
+                message = "Signed URL creation failed: empty response",
+                httpStatus = signRes.code,
+                errorCode = "empty_signed_url",
+                errorMessage = errMsg,
+                uploadPath = objectPath,
+                mimeType = prepared.mimeType,
+                fileSizeBytes = fileSize,
+                hasAuthSession = hasAuthSession,
+                upsert = useUpsert,
+            )
+            return StorageUploadOutcome.Failure("Signed URL creation failed: $errMsg")
+        }
+
+        val resolvedSignedUrl = resolveSignedStorageUrl(baseUrl, rawSigned)
+        logCaptionDiagnostic(
+            level = Log.INFO,
+            message = "Storage upload and signed URL succeeded",
+            httpStatus = signRes.code,
+            errorCode = null,
+            errorMessage = null,
+            uploadPath = objectPath,
+            mimeType = prepared.mimeType,
+            fileSizeBytes = fileSize,
+            hasAuthSession = hasAuthSession,
+            upsert = useUpsert,
+        )
+        return StorageUploadOutcome.Success(signedUrl = resolvedSignedUrl, objectPath = objectPath)
     }
 
     private fun uploadFileBinary(
@@ -897,7 +1227,8 @@ class SupabaseService(context: Context) {
         bearer: String,
         contentType: String,
         file: File,
-    ): Int = runCatching {
+        upsert: Boolean,
+    ): HttpResponse {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
@@ -907,20 +1238,52 @@ class SupabaseService(context: Context) {
             setRequestProperty("apikey", apiKey)
             setRequestProperty("Authorization", "Bearer $bearer")
             setRequestProperty("Content-Type", contentType)
-            setRequestProperty("x-upsert", "true")
+            setRequestProperty("x-upsert", if (upsert) "true" else "false")
         }
-        try {
+        return try {
             file.inputStream().use { input ->
                 conn.outputStream.use { output -> input.copyTo(output, 16_384) }
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            runCatching { stream?.use { it.readBytes() } }
-            code
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            HttpResponse(code, text)
         } finally {
             conn.disconnect()
         }
-    }.getOrDefault(-1)
+    }
+
+    private fun logCaptionDiagnostic(
+        level: Int,
+        message: String,
+        httpStatus: Int?,
+        errorCode: String?,
+        errorMessage: String?,
+        uploadPath: String,
+        mimeType: String,
+        fileSizeBytes: Long,
+        hasAuthSession: Boolean,
+        upsert: Boolean,
+    ) {
+        val summary = buildString {
+            append(message)
+            append(" | bucket=").append(TRANSCRIPTION_UPLOAD_BUCKET)
+            append(" | httpStatus=").append(httpStatus?.toString() ?: "none")
+            append(" | errorCode=").append(errorCode ?: "none")
+            append(" | errorMessage=").append(errorMessage?.take(300) ?: "none")
+            append(" | uploadPath=").append(uploadPath.ifBlank { "none" })
+            append(" | mimeType=").append(mimeType.ifBlank { "none" })
+            append(" | fileSizeBytes=").append(fileSizeBytes)
+            append(" | hasAuthSession=").append(hasAuthSession)
+            append(" | upsert=").append(upsert)
+        }
+        runCatching {
+            when (level) {
+                Log.ERROR -> Log.e(TAG_CAPTION_UPLOAD, summary)
+                else -> Log.i(TAG_CAPTION_UPLOAD, summary)
+            }
+        }
+    }
 
     private data class ResolvedAudio(
         val audioBytes: ByteArray,
@@ -1045,7 +1408,11 @@ class SupabaseService(context: Context) {
         if (session.expiresAtSec <= 0L || session.expiresAtSec > nowSec + 60L) {
             return session
         }
-        if (session.refreshToken.isBlank()) return session
+        return forceRefreshSession(baseUrl, apiKey, session) ?: session
+    }
+
+    private fun forceRefreshSession(baseUrl: String, apiKey: String, session: SupabaseSession): SupabaseSession? {
+        if (session.refreshToken.isBlank()) return null
         val payload = JSONObject().put("refresh_token", session.refreshToken).toString()
         val res = runCatching {
             request(
@@ -1184,6 +1551,8 @@ class SupabaseService(context: Context) {
     }
 
     companion object {
+        const val TRANSCRIPTION_UPLOAD_BUCKET = "transcription-uploads"
+        private const val TAG_CAPTION_UPLOAD = "VydraCaptionUpload"
         private const val PREFS_NAME = "vydra_supabase"
         private const val KEY_ACCESS_TOKEN = "access_token"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
@@ -1196,6 +1565,215 @@ class SupabaseService(context: Context) {
         private const val KEY_EXPIRES_AT = "expires_at_sec"
         private const val KEY_CREDITS_REMAINING = "credits_remaining"
         private const val PLACEHOLDER_KEY = "YOUR_SUPABASE_PUBLISHABLE_KEY"
+
+        data class AudioUploadSpec(
+            val extension: String,
+            val mimeType: String,
+        )
+
+        private val TRANSCRIPTION_ALLOWED_MIMES = setOf(
+            "audio/mp3",
+            "audio/mpeg",
+            "audio/mp4",
+            "audio/aac",
+            "audio/m4a",
+            "audio/x-m4a",
+            "audio/wav",
+            "audio/x-wav",
+            "audio/ogg",
+            "audio/opus",
+            "audio/webm",
+            "audio/flac",
+            "audio/3gpp",
+        )
+
+        fun buildTranscriptionUploadPath(
+            userId: String,
+            projectId: String,
+            extension: String,
+            timestampMs: Long = System.currentTimeMillis(),
+            uniqueSuffix: String = UUID.randomUUID().toString().take(6),
+        ): String {
+            val cleanUser = userId.trim().replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "user" }
+            val cleanProj = projectId.trim().replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "project" }
+            val cleanExt = extension.trimStart('.').lowercase(Locale.US).ifBlank { "wav" }
+            val suffix = uniqueSuffix.trim().replace(Regex("[^A-Za-z0-9_-]"), "")
+            val leaf = if (suffix.isNotEmpty()) "${timestampMs}_$suffix.$cleanExt" else "$timestampMs.$cleanExt"
+            return "$cleanUser/$cleanProj/$leaf"
+        }
+
+        fun canonicalAudioMimeForExtension(ext: String): String? = when (ext.trimStart('.').lowercase(Locale.US)) {
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/m4a"
+            "mp4" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "wav" -> "audio/wav"
+            "ogg", "oga" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "webm", "weba" -> "audio/webm"
+            "flac" -> "audio/flac"
+            "3gp", "3gpp" -> "audio/3gpp"
+            else -> null
+        }
+
+        fun resolveAudioUploadSpec(
+            fileNameOrPath: String,
+            contentResolverMime: String?,
+            bytesHeader: ByteArray = ByteArray(0),
+        ): AudioUploadSpec? {
+            val normalizedMime = normalizeMimeType(contentResolverMime)
+            // Ignore bogus/invalid MIME types like audio/x-view or generic binary placeholders.
+            val trustedExplicitMime = normalizedMime?.takeIf {
+                it in TRANSCRIPTION_ALLOWED_MIMES ||
+                    it == "audio/wave" ||
+                    it == "audio/vnd.wave" ||
+                    it == "application/ogg" ||
+                    it == "audio/x-flac"
+            }
+
+            if (normalizedMime != null &&
+                !isGenericBinaryMime(normalizedMime) &&
+                trustedExplicitMime == null
+            ) {
+                return null
+            }
+
+            val extFromBytes = detectAudioExtensionFromBytes(bytesHeader)
+            val extFromName = fileNameOrPath.substringBefore('?').substringAfterLast('.', "")
+                .lowercase(Locale.US)
+                .takeIf { it in setOf("mp3", "m4a", "mp4", "aac", "wav", "ogg", "oga", "opus", "webm", "weba", "flac", "3gp", "3gpp") }
+            val extFromMime = supportedAudioExtensionForMimeType(trustedExplicitMime)
+
+            val chosenExt = when {
+                extFromBytes != null -> {
+                    // Preserve .m4a when container is ISO ftyp MP4 audio, or .3gp if named .3gp, or .opus when OggS + opus
+                    if (extFromBytes == "m4a" && extFromName in setOf("m4a", "mp4", "3gp", "3gpp")) extFromName!!
+                    else if (extFromBytes == "ogg" && (extFromName == "opus" || trustedExplicitMime == "audio/opus")) "opus"
+                    else extFromBytes
+                }
+                extFromMime != null -> extFromMime
+                extFromName != null -> extFromName
+                else -> return null
+            }
+
+            val chosenMime = when {
+                trustedExplicitMime in TRANSCRIPTION_ALLOWED_MIMES -> {
+                    // Only keep the declared MIME if it agrees with detected bytes (e.g. don't label WAV bytes audio/mpeg)
+                    if (extFromBytes == null ||
+                        supportedAudioExtensionForMimeType(trustedExplicitMime) == chosenExt ||
+                        (chosenExt == "m4a" && trustedExplicitMime in setOf("audio/mp4", "audio/m4a", "audio/x-m4a")) ||
+                        (chosenExt == "opus" && trustedExplicitMime in setOf("audio/opus", "audio/ogg"))
+                    ) {
+                        trustedExplicitMime!!
+                    } else {
+                        canonicalAudioMimeForExtension(chosenExt) ?: return null
+                    }
+                }
+                trustedExplicitMime == "audio/wave" || trustedExplicitMime == "audio/vnd.wave" -> "audio/wav"
+                trustedExplicitMime == "application/ogg" -> if (chosenExt == "opus") "audio/opus" else "audio/ogg"
+                trustedExplicitMime == "audio/x-flac" -> "audio/flac"
+                else -> canonicalAudioMimeForExtension(chosenExt) ?: return null
+            }
+
+            return AudioUploadSpec(extension = chosenExt, mimeType = chosenMime)
+        }
+
+        private fun parseProviderStatusInt(rawBody: String): Int? {
+            val obj = runCatching { JSONObject(rawBody.trim()) }.getOrNull() ?: return null
+            for (k in listOf("providerStatus", "provider_status", "upstream_status", "upstreamStatus")) {
+                if (obj.has(k) && !obj.isNull(k)) {
+                    val v = obj.optInt(k, -1)
+                    if (v in 100..599) return v
+                }
+            }
+            return null
+        }
+
+        fun parseSupabaseStorageError(httpCode: Int, rawBody: String): Pair<String, String> {
+            val trimmed = rawBody.trim()
+            if (trimmed.isEmpty()) return httpCode.toString() to ""
+            val obj = runCatching { JSONObject(trimmed) }.getOrNull()
+            if (obj != null) {
+                val errCode = obj.optString("error", "")
+                    .ifBlank { obj.optString("code", "") }
+                    .ifBlank { obj.optString("statusCode", "") }
+                    .trim()
+                    .ifBlank { httpCode.toString() }
+                val primaryMsg = obj.optString("message", "")
+                    .ifBlank { obj.optString("msg", "") }
+                    .ifBlank { obj.optString("error_description", "") }
+                    .ifBlank { obj.optString("details", "") }
+                    .ifBlank { obj.optString("detail", "") }
+                    .ifBlank { obj.optString("reason", "") }
+                    .ifBlank { obj.optString("whisperx_error", "") }
+                    .ifBlank { obj.optString("upstream_error", "") }
+                    .ifBlank { obj.optString("upstreamError", "") }
+                    .ifBlank { obj.optString("body", "") }
+                    .ifBlank { obj.optString("hint", "") }
+                    .trim()
+                val upstreamStatus = obj.optString("providerStatus", "")
+                    .ifBlank { obj.optString("provider_status", "") }
+                    .ifBlank { obj.optString("upstream_status", "") }
+                    .ifBlank { obj.optString("upstreamStatus", "") }
+                    .ifBlank { obj.optString("status", "") }
+                    .trim()
+                    .takeIf { it.isNotEmpty() && it != httpCode.toString() }
+                val errMsg = when {
+                    primaryMsg.isNotEmpty() && upstreamStatus != null && upstreamStatus !in primaryMsg ->
+                        "$primaryMsg [upstream $upstreamStatus]"
+                    primaryMsg.isNotEmpty() -> primaryMsg
+                    upstreamStatus != null -> "$errCode [upstream $upstreamStatus]"
+                    else -> obj.optString("error", "").trim()
+                }
+                return errCode to errMsg
+            }
+            return httpCode.toString() to trimmed.take(240)
+        }
+
+        fun classifyStorageFailure(
+            stage: String,
+            httpCode: Int,
+            supabaseErrorCode: String,
+            supabaseErrorMessage: String,
+            fallbackDetail: String = "",
+        ): String {
+            val codeLower = supabaseErrorCode.lowercase(Locale.US)
+            val msgLower = supabaseErrorMessage.lowercase(Locale.US)
+            val detail = supabaseErrorMessage.ifBlank {
+                supabaseErrorCode.takeIf { it.isNotBlank() && it != httpCode.toString() }.orEmpty()
+            }.ifBlank { fallbackDetail }
+            val suffix = if (detail.isNotBlank()) " ($detail)" else ""
+
+            return when {
+                httpCode == 401 ||
+                    "jwt expired" in msgLower ||
+                    "invalid jwt" in msgLower ||
+                    "invalid_token" in codeLower ||
+                    "not authenticated" in msgLower -> "Storage authentication failed$suffix"
+
+                httpCode == 409 ||
+                    codeLower == "duplicate" ||
+                    "already exists" in msgLower ||
+                    "duplicate" in msgLower -> "Storage object already exists$suffix"
+
+                httpCode == 415 ||
+                    codeLower == "invalidmimetype" ||
+                    "mime type" in msgLower ||
+                    "content-type" in msgLower ||
+                    "not supported" in msgLower && "mime" in msgLower -> "Invalid MIME type$suffix"
+
+                httpCode == 403 ||
+                    codeLower == "unauthorized" ||
+                    codeLower == "accessdenied" ||
+                    "row-level security" in msgLower ||
+                    "permission" in msgLower ||
+                    "policy" in msgLower -> "Storage permission denied$suffix"
+
+                stage == "SIGN" -> "Signed URL creation failed$suffix"
+                stage == "WHISPERX" -> "WhisperX request failed$suffix"
+                else -> "Upload failed$suffix"
+            }
+        }
 
         fun parseConfigStatus(rawUrl: String, rawKey: String): SupabaseConfigStatus {
             val url = rawUrl.trim().trimEnd('/')
@@ -1312,8 +1890,12 @@ class SupabaseService(context: Context) {
                 "audio/mpeg", "audio/mp3" -> "mp3"
                 "audio/ogg", "application/ogg" -> "ogg"
                 "audio/opus" -> "opus"
-                "audio/mp4", "audio/m4a", "audio/aac", "audio/x-m4a" -> "m4a"
+                "audio/m4a", "audio/x-m4a" -> "m4a"
+                "audio/mp4" -> "mp4"
+                "audio/aac" -> "aac"
+                "audio/webm" -> "webm"
                 "audio/flac", "audio/x-flac" -> "flac"
+                "audio/3gpp" -> "3gp"
                 else -> null
             }
         }
@@ -1360,9 +1942,15 @@ class SupabaseService(context: Context) {
                     if (isWave) return "wav"
                 }
                 if (b0 == 'I'.code && b1 == 'D'.code && b2 == '3'.code) return "mp3"
+                if (b0 == 0xFF && (b1 and 0xF6) == 0xF0) return "aac"
                 if (b0 == 0xFF && (b1 and 0xE0) == 0xE0) return "mp3"
-                if (b0 == 'O'.code && b1 == 'g'.code && b2 == 'g'.code && b3 == 'S'.code) return "ogg"
+                if (b0 == 'O'.code && b1 == 'g'.code && b2 == 'g'.code && b3 == 'S'.code) {
+                    // Check for OpusHead inside first page
+                    val ascii = bytes.copyOfRange(0, minOf(bytes.size, 48)).toString(Charsets.ISO_8859_1)
+                    return if (ascii.contains("OpusHead")) "opus" else "ogg"
+                }
                 if (b0 == 'f'.code && b1 == 'L'.code && b2 == 'a'.code && b3 == 'C'.code) return "flac"
+                if (b0 == 0x1A && b1 == 0x45 && b2 == 0xDF && b3 == 0xA3) return "webm"
                 if (bytes.size >= 8 &&
                     bytes[4] == 'f'.code.toByte() &&
                     bytes[5] == 't'.code.toByte() &&
@@ -1383,7 +1971,7 @@ class SupabaseService(context: Context) {
             detectAudioExtensionFromBytes(bytes)?.let { return it }
             supportedAudioExtensionForMimeType(contentType)?.let { return it }
             val cleanHint = pathHint.substringBefore('?').substringAfterLast('.', "").lowercase(Locale.US)
-            if (cleanHint in setOf("wav", "mp3", "ogg", "oga", "opus", "m4a", "aac", "flac")) return cleanHint
+            if (cleanHint in setOf("wav", "mp3", "ogg", "oga", "opus", "m4a", "mp4", "aac", "webm", "flac", "3gp", "3gpp")) return cleanHint
             return null
         }
 

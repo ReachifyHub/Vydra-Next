@@ -77,31 +77,20 @@ private val LANGUAGES = listOf(
     "ar" to "Arabic", "hi" to "Hindi", "ja" to "Japanese", "ko" to "Korean", "zh" to "Chinese",
 )
 
-private val CAPTION_MODELS = listOf(
-    "whisper-base" to "Faster",
-    "whisper-small" to "More accurate",
-)
-
 private fun prefs(ctx: Context) = ctx.getSharedPreferences("speech", Context.MODE_PRIVATE)
-
-private fun defaultSpeechModel(ctx: Context): String {
-    val saved = prefs(ctx).getString("model", null)
-    return if (saved == "whisper-base" || saved == "whisper-small") saved else "whisper-small"
-}
 
 /** Captions: generated online from the timeline voiceover via WhisperX, then styled. */
 @Composable
 fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
-    var model by remember { mutableStateOf(defaultSpeechModel(ctx)) }
     var language by remember { mutableStateOf(prefs(ctx).getString("language", "auto") ?: "auto") }
     val running = ed.captionProgress
     val has = ed.timeline?.captions?.isNotEmpty() == true
     var look by remember { mutableStateOf<CaptionLook?>(null) }
     LaunchedEffect(ed.timeline?.revision, has) { look = if (has) ed.captionLook() else null }
     fun go() {
-        prefs(ctx).edit().putString("model", model).putString("language", language).apply()
-        ed.makeCaptions(model, language)
+        prefs(ctx).edit().putString("language", language).apply()
+        ed.makeCaptions(language)
     }
     ToolPanel(
         "Captions", close, modifier, tag = "captions_panel",
@@ -116,14 +105,6 @@ fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = 
                 Spacer(Modifier.height(8.dp))
                 ChipRow {
                     for ((id, name) in LANGUAGES) SelectChip(name, language == id, { language = id }, tag = "captions_language_$id")
-                }
-                Spacer(Modifier.height(16.dp))
-                Text("Speech model", style = FcType.Label, color = Fc.Secondary, modifier = pad)
-                Spacer(Modifier.height(8.dp))
-                ChipRow {
-                    for ((id, label) in CAPTION_MODELS) {
-                        SelectChip(label, model == id, { model = id }, tag = "captions_model_$id")
-                    }
                 }
                 Spacer(Modifier.height(16.dp))
                 PrimaryButton(if (has) "Make captions again" else "Make captions", { go() }, modifier = pad, tag = "captions_make_button")

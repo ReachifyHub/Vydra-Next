@@ -355,7 +355,7 @@ fun PrimaryButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifi
 
 /** A plain text button in a dialog. */
 @Composable
-fun DialogButton(text: String, onClick: () -> Unit, filled: Boolean, destructive: Boolean = false, enabled: Boolean = true) {
+fun DialogButton(text: String, onClick: () -> Unit, filled: Boolean, destructive: Boolean = false, enabled: Boolean = true, tag: String? = null) {
     Box(
         Modifier
             .height(40.dp)
@@ -366,6 +366,7 @@ fun DialogButton(text: String, onClick: () -> Unit, filled: Boolean, destructive
                 else Modifier.border(2.dp, Fc.Divider, CircleShape),
             )
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .then(if (tag != null) Modifier.testTag(tag) else Modifier)
             .padding(horizontal = 18.dp),
         contentAlignment = Alignment.Center,
     ) {

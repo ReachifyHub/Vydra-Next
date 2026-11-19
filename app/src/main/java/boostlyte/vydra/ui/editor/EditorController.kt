@@ -29,6 +29,7 @@ import boostlyte.vydra.core.LaneKind
 import boostlyte.vydra.core.MobileSession
 import boostlyte.vydra.core.Renderer
 import boostlyte.vydra.core.SessionStatus
+import boostlyte.vydra.core.SpeechAndCaptions
 import boostlyte.vydra.core.SpeechRuntime
 import boostlyte.vydra.core.SpeechSettings
 import boostlyte.vydra.core.TextStyle
@@ -818,7 +819,7 @@ class EditorController(
      * Generates free online WhisperX captions via Supabase `transcribe-whisper`.
      * Never deducts transcription credits and never returns fake/mock captions on failure.
      */
-    fun makeCaptions(model: String, language: String) {
+    fun makeCaptions(language: String) {
         if (captionProgress != null) return
         stop()
         captionCancelled = false
@@ -826,20 +827,16 @@ class EditorController(
         captionOnlineJob = scope.launch {
             val baseCache = SpeechRuntime.appContext?.cacheDir ?: project.dir
             val tmpWav = File(baseCache, "captions_upload_${project.id}_${System.currentTimeMillis()}.wav")
+            var shouldDeleteTmp = false
             try {
-                val prepared = engine.command {
-                    prepareTimelineAudioForCaptions(project.id, tmpWav.absolutePath)
-                }
-                if (captionCancelled || !isActive) return@launch
-
-                when (
-                    val res = host.supabaseService.transcribeCaptions(
-                        audioFile = tmpWav,
+                suspend fun runAttempt(prepared: SpeechAndCaptions.PreparedCaptionAudio): CaptionsGenerateResult =
+                    host.supabaseService.transcribeCaptions(
+                        audioPathOrUri = prepared.uploadPathOrUri,
                         audioDurationSeconds = prepared.durationSeconds,
                         projectId = project.id,
                         audioAssetId = prepared.audioAssetId,
                         language = language,
-                        model = model,
+                        mimeHint = prepared.mimeHint,
                         isCancelled = { captionCancelled },
                         onStage = { frac, stage ->
                             scope.launch(androidx.compose.ui.platform.AndroidUiDispatcher.Main) {
@@ -849,7 +846,29 @@ class EditorController(
                             }
                         },
                     )
+
+                val initialPrepared = engine.command {
+                    prepareTimelineAudioForCaptions(project.id, tmpWav.absolutePath, forceWav = false)
+                }
+                shouldDeleteTmp = initialPrepared.shouldDeleteUploadFile
+                if (captionCancelled || !isActive) return@launch
+
+                var res = runAttempt(initialPrepared)
+                if (!captionCancelled && isActive &&
+                    res is CaptionsGenerateResult.Error &&
+                    res.canFallbackToWav &&
+                    !initialPrepared.shouldDeleteUploadFile
                 ) {
+                    captionProgress = CaptionStatus(0.20, "Converting audio to WAV & retrying…", false, null, 0u)
+                    val wavPrepared = engine.command {
+                        prepareTimelineAudioForCaptions(project.id, tmpWav.absolutePath, forceWav = true)
+                    }
+                    shouldDeleteTmp = wavPrepared.shouldDeleteUploadFile
+                    if (captionCancelled || !isActive) return@launch
+                    res = runAttempt(wavPrepared)
+                }
+
+                when (res) {
                     is CaptionsGenerateResult.Success -> {
                         if (captionCancelled || !isActive) return@launch
                         captionProgress = CaptionStatus(0.95, "Saving captions…", false, null, 0u)
@@ -868,7 +887,9 @@ class EditorController(
             } catch (e: Exception) {
                 if (!captionCancelled) host.tell(e.userMessage)
             } finally {
-                withContext(Dispatchers.IO) { runCatching { tmpWav.delete() } }
+                if (shouldDeleteTmp) {
+                    withContext(Dispatchers.IO) { runCatching { tmpWav.delete() } }
+                }
                 captionOnlineJob = null
                 captionProgress = null
             }

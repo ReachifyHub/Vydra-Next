@@ -209,7 +209,9 @@ class Projects(private val context: Context) {
         val resolver = context.contentResolver
         val name = displayName(resolver, uri)
         val ext = name.substringAfterLast('.', "").lowercase()
-        val type = resolver.getType(uri) ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: ""
+        val type = resolver.getType(uri)?.substringBefore(';')?.trim()?.lowercase()
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.lowercase()
+            ?: ""
         val dir = p.mediaDir.apply { mkdirs() }
         val isImage = type.startsWith("image/") || ext in boostlyte.vydra.core.MediaProber.imageExt
         if (isImage) {
@@ -222,7 +224,17 @@ class Projects(private val context: Context) {
                 return out
             }
         }
-        val out = uniqueFile(dir, safeName(name))
+        val cleaned = safeName(name)
+        val hasExt = cleaned.substringAfterLast('.', "").isNotEmpty() && cleaned.contains('.')
+        val resolvedExt = if (hasExt) {
+            ""
+        } else {
+            boostlyte.vydra.cloud.SupabaseService.supportedAudioExtensionForMimeType(type)
+                ?: MimeTypeMap.getSingleton().getExtensionFromMimeType(type)
+                ?: ""
+        }
+        val targetName = if (resolvedExt.isNotBlank()) "$cleaned.$resolvedExt" else cleaned
+        val out = uniqueFile(dir, targetName)
         resolver.openInputStream(uri)?.use { input -> out.outputStream().use { input.copyTo(it) } }
             ?: throw java.io.FileNotFoundException("The file could not be read.")
         return out

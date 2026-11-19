@@ -154,9 +154,13 @@ class MobileSession {
         SpeechAndCaptions.editSpeechFile(store, clip.toLong(), path, settings).toULong()
     }
 
-    fun prepareTimelineAudioForCaptions(projectId: String, outFilePath: String): SpeechAndCaptions.PreparedCaptionAudio =
+    fun prepareTimelineAudioForCaptions(
+        projectId: String,
+        outFilePath: String,
+        forceWav: Boolean = false,
+    ): SpeechAndCaptions.PreparedCaptionAudio =
         synchronized(lock) {
-            SpeechAndCaptions.prepareTimelineAudioForCaptions(store, projectId, File(outFilePath))
+            SpeechAndCaptions.prepareTimelineAudioForCaptions(store, projectId, File(outFilePath), forceWav = forceWav)
         }
 
     fun applyOnlineCaptions(transcript: TranscriptData): Int = synchronized(lock) {

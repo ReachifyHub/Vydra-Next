@@ -2,6 +2,7 @@
 <paths>
     <cache-path name="share" path="share/" />
     <cache-path name="export" path="export/" />
+    <cache-path name="updates" path="updates/" />
     <external-files-path name="movies" path="Movies/" />
     <external-path name="public_movies" path="Movies/" />
 </paths>

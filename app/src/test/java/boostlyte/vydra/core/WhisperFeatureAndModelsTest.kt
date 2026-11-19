@@ -210,4 +210,79 @@ class WhisperFeatureAndModelsTest {
             WhisperEngine.buildRemainingPromptTokens(monoCfg, "auto", sotLogits),
         )
     }
+
+    @Test
+    fun prepareTimelineAudioForCaptionsSupportsDirectM4aAndContentUrisAndRejectsEmptyTimeline() {
+        val dir = Files.createTempDirectory("vydra_prep_caption_audio").toFile()
+        try {
+            val outWav = File(dir, "mixed.wav")
+
+            // 1. Empty timeline fails cleanly
+            val emptyStore = ProjectStore()
+            var emptyErr: String? = null
+            try {
+                SpeechAndCaptions.prepareTimelineAudioForCaptions(emptyStore, "proj-empty", outWav)
+            } catch (ex: MobileException) {
+                emptyErr = ex.message
+            }
+            assertEquals("Add voiceover or audio to the timeline first.", emptyErr)
+
+            // 2. Single unedited M4A file uses fast-path without rewriting to WAV
+            val m4aFile = File(dir, "voice.m4a").apply {
+                writeBytes(byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 0, 0, 0, 0))
+            }
+            val fileStore = ProjectStore()
+            val fileSnap = fileStore.snapshot
+            val fileItemId = fileSnap.allocId()
+            fileSnap.items[fileItemId] = MediaItemRecord(
+                id = fileItemId,
+                name = "voice.m4a",
+                kind = ClipKind.AUDIO,
+                path = m4aFile.absolutePath,
+                durationTicks = 5L * TPS,
+                hasAudio = true,
+            )
+            fileSnap.audioLanes[0].clips += ClipRecord(
+                id = fileSnap.allocId(),
+                itemId = fileItemId,
+                kind = ClipKind.AUDIO,
+                start = 0L,
+                duration = 5L * TPS,
+                name = "voice.m4a",
+            )
+            val preparedFile = SpeechAndCaptions.prepareTimelineAudioForCaptions(fileStore, "proj-m4a", outWav)
+            assertEquals(m4aFile.absolutePath, preparedFile.uploadPathOrUri)
+            assertFalse(preparedFile.shouldDeleteUploadFile)
+            assertEquals(fileItemId.toString(), preparedFile.audioAssetId)
+            assertEquals(5.0, preparedFile.durationSeconds, 1e-3)
+
+            // 3. Single unedited content:// audio clip forwards content URI directly
+            val uriStore = ProjectStore()
+            val uriSnap = uriStore.snapshot
+            val uriItemId = uriSnap.allocId()
+            uriSnap.items[uriItemId] = MediaItemRecord(
+                id = uriItemId,
+                name = "VoiceNote",
+                kind = ClipKind.AUDIO,
+                path = "content://com.android.providers.media.documents/document/audio%3A99",
+                durationTicks = 8L * TPS,
+                hasAudio = true,
+            )
+            uriSnap.audioLanes[0].clips += ClipRecord(
+                id = uriSnap.allocId(),
+                itemId = uriItemId,
+                kind = ClipKind.AUDIO,
+                start = 0L,
+                duration = 8L * TPS,
+                name = "VoiceNote",
+            )
+            val preparedUri = SpeechAndCaptions.prepareTimelineAudioForCaptions(uriStore, "proj-uri", outWav)
+            assertEquals("content://com.android.providers.media.documents/document/audio%3A99", preparedUri.uploadPathOrUri)
+            assertFalse(preparedUri.shouldDeleteUploadFile)
+            assertEquals(uriItemId.toString(), preparedUri.audioAssetId)
+            assertEquals(8.0, preparedUri.durationSeconds, 1e-3)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

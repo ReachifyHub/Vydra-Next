@@ -1,7 +1,5 @@
 package boostlyte.vydra.ui.home
 
-import android.content.Intent
-import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -50,6 +48,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import boostlyte.vydra.R
+import boostlyte.vydra.cloud.AppUpdateService
 import boostlyte.vydra.cloud.SupabaseService
 import boostlyte.vydra.cloud.UserProfile
 import boostlyte.vydra.core.ModelPackage
@@ -73,10 +72,8 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private const val SOURCE_URL = "https://github.com/storytold/filmcraft"
-
 @Composable
-private fun Page(title: String, onClose: () -> Unit, tag: String, content: @Composable () -> Unit) {
+internal fun Page(title: String, onClose: () -> Unit, tag: String, content: @Composable () -> Unit) {
     BackHandler(onBack = onClose)
     Column(Modifier.fillMaxSize().background(Fc.Black).statusBarsPadding().navigationBarsPadding().testTag(tag)) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -92,12 +89,30 @@ private fun Page(title: String, onClose: () -> Unit, tag: String, content: @Comp
 }
 
 @Composable
-private fun Row48(label: String, onClick: () -> Unit) {
+private fun Row48(
+    label: String,
+    subtitle: String? = null,
+    tag: String? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp)).clickable(role = Role.Button, onClick = onClick).padding(horizontal = 12.dp, vertical = 12.dp),
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .then(if (tag != null) Modifier.testTag(tag) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = FcType.Body, color = Fc.Body, modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f)) {
+            Text(label, style = FcType.Body, color = if (enabled) Fc.Body else Fc.Detail)
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(subtitle, style = FcType.BodySmall, color = Fc.Detail)
+            }
+        }
         GlyphIcon(LucideIcons.ChevronRight.glyph(), Fc.Detail, size = 20.dp)
     }
 }
@@ -115,9 +130,11 @@ private fun bytesOnDisk(p: ModelPackage): Long = File(p.dir).listFiles()?.sumOf 
 
 @Composable
 fun SettingsScreen(vm: AppViewModel) {
+    val ctx = LocalContext.current
     var refresh by remember { mutableIntStateOf(0) }
     var asking by remember { mutableStateOf<ModelPackage?>(null) }
     val downloading = ModelDownloads.state?.id
+    val updateUi = vm.updateUi
     val stored by produceState(emptyList<Pair<ModelPackage, Long>>(), refresh, downloading) {
         value = withContext(Dispatchers.IO) {
             runCatching { speechModels().map { it to bytesOnDisk(it) }.filter { it.second > 0 } }.getOrDefault(emptyList())
@@ -127,7 +144,30 @@ fun SettingsScreen(vm: AppViewModel) {
     Page("Settings", { vm.back() }, "screen_settings") {
         UserProfileSection(vm)
         Spacer(Modifier.height(24.dp))
-        Row48("About Vydra") { vm.show(Screen.About) }
+        val updateSubtitle = when {
+            updateUi.checking -> "Checking for updates…"
+            updateUi.lastCheckedUpToDate -> "You're using the latest version."
+            vm.appVersion.isNotBlank() -> "Current version ${vm.appVersion}"
+            else -> null
+        }
+        Row48(
+            label = "Check update",
+            subtitle = updateSubtitle,
+            tag = "settings_check_update",
+            enabled = !updateUi.checking && !updateUi.downloading,
+        ) {
+            vm.checkForUpdates(silent = false)
+        }
+        Row48("Join community", tag = "settings_join_community") {
+            openExternalUrl(ctx, AppUpdateService.COMMUNITY_WHATSAPP_URL) { vm.tell(it) }
+        }
+        Row48("Privacy policy", tag = "settings_privacy_policy") {
+            openExternalUrl(ctx, AppUpdateService.PRIVACY_POLICY_URL) { vm.tell(it) }
+        }
+        Row48("Terms of service", tag = "settings_terms_of_service") {
+            openExternalUrl(ctx, AppUpdateService.TERMS_OF_SERVICE_URL) { vm.tell(it) }
+        }
+        Row48("About Vydra", tag = "settings_about_vydra") { vm.show(Screen.About) }
         if (stored.isNotEmpty()) {
             Spacer(Modifier.height(24.dp))
             Text("Downloaded for captions", style = FcType.Label, color = Fc.Secondary, modifier = Modifier.padding(horizontal = 12.dp))
@@ -179,6 +219,7 @@ private fun UserProfileSection(vm: AppViewModel) {
             isError = account.isError,
             onRefresh = { vm.refreshAccountProfile(silent = false) },
             onEditName = { editingName = true },
+            onBuyCredit = { vm.show(Screen.BuyCredit) },
             onSignOut = { vm.signOutAccount() },
         )
     } else {
@@ -214,6 +255,7 @@ private fun ProfileCard(
     isError: Boolean,
     onRefresh: () -> Unit,
     onEditName: () -> Unit,
+    onBuyCredit: () -> Unit,
     onSignOut: () -> Unit,
 ) {
     Column(
@@ -301,11 +343,35 @@ private fun ProfileCard(
             HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
             ProfileDetailRow("Email", profile.email)
             HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
-            ProfileDetailRow(
-                label = "Credits",
-                value = creditsRemaining?.let { SupabaseService.formatCredits(it) } ?: if (busy) "Loading…" else "—",
-                tag = "profile_credits_value",
-            )
+            if (creditsRemaining == 0L) {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Credits", style = FcType.Caption, color = Fc.Detail)
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "0",
+                            style = FcType.BodySmall,
+                            color = Fc.Title,
+                            modifier = Modifier.testTag("profile_credits_value"),
+                        )
+                    }
+                    DialogButton(
+                        text = "Buy credit",
+                        onClick = onBuyCredit,
+                        filled = true,
+                        tag = "profile_buy_credit_button",
+                    )
+                }
+            } else {
+                ProfileDetailRow(
+                    label = "Credits",
+                    value = creditsRemaining?.let { SupabaseService.formatCredits(it) } ?: if (busy) "Loading…" else "—",
+                    tag = "profile_credits_value",
+                )
+            }
             val joined = remember(profile.createdAt) { SupabaseService.formatIsoDate(profile.createdAt) }
             if (joined.isNotBlank()) {
                 HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
@@ -540,7 +606,6 @@ private fun AccountTextField(
 
 @Composable
 fun AboutScreen(vm: AppViewModel) {
-    val ctx = LocalContext.current
     Page("About Vydra", { vm.back() }, "screen_about") {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Fc.Layer1).padding(16.dp)) {
             Image(painterResource(R.drawable.ic_launcher_tile), contentDescription = "Vydra", modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)))
@@ -553,10 +618,6 @@ fun AboutScreen(vm: AppViewModel) {
                 style = FcType.BodySmall,
                 color = Fc.Body,
             )
-            Spacer(Modifier.height(12.dp))
-            HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
-            Row48("Source code") { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(SOURCE_URL))) } }
-            Row48("Open-source licences") { vm.show(Screen.Licences) }
         }
     }
 }

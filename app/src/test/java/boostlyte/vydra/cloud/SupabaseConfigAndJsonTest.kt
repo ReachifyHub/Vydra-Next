@@ -299,4 +299,164 @@ class SupabaseConfigAndJsonTest {
             SupabaseService.resolveSignedStorageUrl(base, "https://cdn.example.com/signed.wav"),
         )
     }
+
+    @Test
+    fun buildTranscriptionUploadPathIsUniqueAndUsesExpectedFormat() {
+        assertEquals("transcription-uploads", SupabaseService.TRANSCRIPTION_UPLOAD_BUCKET)
+        val p1 = SupabaseService.buildTranscriptionUploadPath(
+            userId = "user-abc/1",
+            projectId = "proj 42",
+            extension = ".M4A",
+            timestampMs = 1731900000123L,
+            uniqueSuffix = "ab12cd",
+        )
+        val p2 = SupabaseService.buildTranscriptionUploadPath(
+            userId = "user-abc/1",
+            projectId = "proj 42",
+            extension = ".M4A",
+            timestampMs = 1731900000123L,
+            uniqueSuffix = "ef34gh",
+        )
+        assertEquals("user-abc_1/proj_42/1731900000123_ab12cd.m4a", p1)
+        assertEquals("user-abc_1/proj_42/1731900000123_ef34gh.m4a", p2)
+        assertFalse(p1 == p2)
+    }
+
+    @Test
+    fun resolveAudioUploadSpecHandlesAllowedMimesExtensionsAndHeaders() {
+        val m4aHeader = byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+        val mp3Header = "ID3\u0003\u0000\u0000\u0000".toByteArray()
+        val wavHeader = "RIFF\u0024\u0000\u0000\u0000WAVEfmt ".toByteArray()
+        val oggHeader = "OggS\u0000\u0002\u0000\u0000".toByteArray()
+        val opusHeader = "OggS\u0000\u0002\u0000\u0000\u0000\u0000OpusHead".toByteArray()
+        val flacHeader = "fLaC\u0000\u0000\u0000".toByteArray()
+        val aacHeader = byteArrayOf(0xFF.toByte(), 0xF1.toByte(), 0x50, 0x80.toByte())
+        val webmHeader = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte())
+
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("m4a", "audio/x-m4a"),
+            SupabaseService.resolveAudioUploadSpec("voiceover.m4a", "audio/x-m4a", m4aHeader),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("m4a", "audio/m4a"),
+            SupabaseService.resolveAudioUploadSpec("content://com.android.providers/123", "application/octet-stream", m4aHeader),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("mp3", "audio/mpeg"),
+            SupabaseService.resolveAudioUploadSpec("speech.mp3", null, mp3Header),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("wav", "audio/wav"),
+            SupabaseService.resolveAudioUploadSpec("speech.wav", "audio/wav", wavHeader),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("wav", "audio/wav"),
+            // Mismatched audio/mpeg header on real WAV bytes is corrected to audio/wav
+            SupabaseService.resolveAudioUploadSpec("speech.wav", "audio/mpeg", wavHeader),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("ogg", "audio/ogg"),
+            SupabaseService.resolveAudioUploadSpec("clip.ogg", "application/ogg", oggHeader),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("opus", "audio/opus"),
+            SupabaseService.resolveAudioUploadSpec("clip.opus", null, opusHeader),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("flac", "audio/flac"),
+            SupabaseService.resolveAudioUploadSpec("clip.flac", "audio/x-flac", flacHeader),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("aac", "audio/aac"),
+            SupabaseService.resolveAudioUploadSpec("clip.aac", "audio/aac", aacHeader),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("webm", "audio/webm"),
+            SupabaseService.resolveAudioUploadSpec("clip.webm", "audio/webm", webmHeader),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("3gp", "audio/3gpp"),
+            SupabaseService.resolveAudioUploadSpec("recording.3gp", "audio/3gpp", ByteArray(0)),
+        )
+        assertEquals(
+            SupabaseService.Companion.AudioUploadSpec("mp4", "audio/mp4"),
+            SupabaseService.resolveAudioUploadSpec("voice.mp4", "audio/mp4", m4aHeader),
+        )
+
+        // Unsupported MIME types are cleanly rejected
+        assertEquals(null, SupabaseService.resolveAudioUploadSpec("bad.html", "text/html", ByteArray(0)))
+        assertEquals(null, SupabaseService.resolveAudioUploadSpec("bad.bin", "audio/x-view", ByteArray(0)))
+        assertEquals(null, SupabaseService.resolveAudioUploadSpec("unknown", null, "not audio".toByteArray()))
+    }
+
+    @Test
+    fun storageErrorsAreParsedAndCategorizedClearly() {
+        val (permCode, permMsg) = SupabaseService.parseSupabaseStorageError(
+            403,
+            """{"statusCode":"403","error":"Unauthorized","message":"new row violates row-level security policy"}""",
+        )
+        assertEquals("Unauthorized", permCode)
+        assertEquals("new row violates row-level security policy", permMsg)
+        assertTrue(
+            SupabaseService.classifyStorageFailure("UPLOAD", 403, permCode, permMsg)
+                .startsWith("Storage permission denied"),
+        )
+
+        val (authCode, authMsg) = SupabaseService.parseSupabaseStorageError(
+            401,
+            """{"error":"invalid_token","message":"JWT expired"}""",
+        )
+        assertTrue(
+            SupabaseService.classifyStorageFailure("UPLOAD", 401, authCode, authMsg)
+                .startsWith("Storage authentication failed"),
+        )
+
+        val (dupCode, dupMsg) = SupabaseService.parseSupabaseStorageError(
+            409,
+            """{"statusCode":"409","error":"Duplicate","message":"The resource already exists"}""",
+        )
+        assertTrue(
+            SupabaseService.classifyStorageFailure("UPLOAD", 409, dupCode, dupMsg)
+                .startsWith("Storage object already exists"),
+        )
+
+        val (mimeCode, mimeMsg) = SupabaseService.parseSupabaseStorageError(
+            415,
+            """{"statusCode":"415","error":"InvalidMimeType","message":"mime type text/plain is not supported"}""",
+        )
+        assertTrue(
+            SupabaseService.classifyStorageFailure("UPLOAD", 415, mimeCode, mimeMsg)
+                .startsWith("Invalid MIME type"),
+        )
+
+        assertTrue(
+            SupabaseService.classifyStorageFailure("SIGN", 500, "500", "signing error")
+                .startsWith("Signed URL creation failed"),
+        )
+        val (wxCode, wxMsg) = SupabaseService.parseSupabaseStorageError(
+            502,
+            """{"error":"whisperx_failed","detail":"ffmpeg decode failed","upstream_status":"500"}""",
+        )
+        assertEquals("whisperx_failed", wxCode)
+        assertEquals("ffmpeg decode failed [upstream 500]", wxMsg)
+        assertEquals(
+            "WhisperX request failed (ffmpeg decode failed [upstream 500])",
+            SupabaseService.classifyStorageFailure("WHISPERX", 502, wxCode, wxMsg),
+        )
+
+        val (wx422Code, wx422Msg) = SupabaseService.parseSupabaseStorageError(
+            502,
+            """{"error":"whisperx_failed","code":"whisperx_failed","providerStatus":422,"jobId":"50799be1"}""",
+        )
+        assertEquals("whisperx_failed", wx422Code)
+        assertEquals("whisperx_failed [upstream 422]", wx422Msg)
+        assertTrue(
+            SupabaseService.classifyStorageFailure("WHISPERX", 502, wx422Code, wx422Msg)
+                .contains("upstream 422"),
+        )
+        assertTrue(
+            SupabaseService.classifyStorageFailure("UPLOAD", 500, "500", "internal error")
+                .startsWith("Upload failed"),
+        )
+    }
 }

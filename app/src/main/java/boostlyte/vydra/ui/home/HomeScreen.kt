@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.navigationBars
@@ -38,6 +39,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -59,6 +61,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import boostlyte.vydra.R
+import boostlyte.vydra.cloud.SupabaseService
 import boostlyte.vydra.engine.ProjectEntry
 import boostlyte.vydra.ui.AppViewModel
 import boostlyte.vydra.ui.Fc
@@ -79,6 +82,11 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(vm: AppViewModel) {
+    LaunchedEffect(vm.accountState.profile?.userId) {
+        if (vm.accountState.profile != null) {
+            vm.refreshAccountProfile(silent = true)
+        }
+    }
     Box(Modifier.fillMaxSize().background(Fc.Black).windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.navigationBars).only(WindowInsetsSides.Horizontal)).testTag("screen_home")) {
         Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState())) {
             HomeTopBar(vm)
@@ -149,13 +157,58 @@ fun HomeScreen(vm: AppViewModel) {
 
 @Composable
 private fun HomeTopBar(vm: AppViewModel) {
-    val profile = vm.accountState.profile
+    val account = vm.accountState
+    val profile = account.profile
+    val credits = account.creditsRemaining
     Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp).testTag("home_screen_top_bar"), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             Image(painterResource(R.drawable.ic_launcher_tile), contentDescription = "Vydra", modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)))
         }
         Spacer(Modifier.weight(1f))
         if (profile != null) {
+            val formattedCredits = credits?.let { SupabaseService.formatCredits(it) }
+            val creditsLabel = when {
+                formattedCredits != null -> "$formattedCredits credits"
+                account.busy -> "Loading credits…"
+                else -> "— credits"
+            }
+            val creditsDescription = when {
+                formattedCredits != null -> "$formattedCredits credits remaining. Open settings."
+                account.busy -> "Loading remaining credits. Open settings."
+                else -> "Remaining credits unavailable. Open settings."
+            }
+            Box(
+                Modifier
+                    .height(48.dp)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button) { vm.show(Screen.Settings) }
+                    .padding(horizontal = 4.dp)
+                    .testTag("home_credits_badge")
+                    .semantics { contentDescription = creditsDescription },
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    Modifier
+                        .height(34.dp)
+                        .clip(CircleShape)
+                        .background(Fc.Layer1)
+                        .border(1.dp, Fc.Hairline, CircleShape)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    GlyphIcon(LucideIcons.WandSparkles.glyph(), Fc.AccentLight, size = 15.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        creditsLabel,
+                        style = FcType.Caption,
+                        color = Fc.Title,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 180.dp),
+                    )
+                }
+            }
             Box(
                 Modifier
                     .size(48.dp)
@@ -177,6 +230,36 @@ private fun HomeTopBar(vm: AppViewModel) {
                 }
             }
         } else {
+            Box(
+                Modifier
+                    .height(48.dp)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button) { vm.show(Screen.Settings) }
+                    .padding(horizontal = 4.dp)
+                    .testTag("home_credits_badge")
+                    .semantics { contentDescription = "Sign in to view remaining credits" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    Modifier
+                        .height(34.dp)
+                        .clip(CircleShape)
+                        .background(Fc.Layer1)
+                        .border(1.dp, Fc.Hairline, CircleShape)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    GlyphIcon(LucideIcons.WandSparkles.glyph(), Fc.Secondary, size = 15.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "Sign in",
+                        style = FcType.Caption,
+                        color = Fc.Secondary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
             FcIconButton(
                 glyph = LucideIcons.User.glyph(),
                 description = "Sign in or profile",
