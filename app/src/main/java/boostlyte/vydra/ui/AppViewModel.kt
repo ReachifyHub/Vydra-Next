@@ -287,12 +287,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         viewModelScope.launch { projectList = withContext(Dispatchers.IO) { projects.list() } }
     }
 
+    private var buyCreditReturnScreen: Screen = Screen.Settings
+
     private fun buildInitialAccountState(): AccountState {
         val cfg = supabase.configStatus()
         return AccountState(
             configured = cfg.isConfigured,
             profile = supabase.currentProfile(),
-            creditsRemaining = supabase.currentCreditsRemaining(),
+            ttsCreditsRemaining = supabase.currentTtsCreditsRemaining(),
+            autoAssembleCreditsRemaining = supabase.currentAutoAssembleCreditsRemaining(),
         )
     }
 
@@ -315,7 +318,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = res.profile,
-                        creditsRemaining = res.creditsRemaining ?: accountState.creditsRemaining,
+                        ttsCreditsRemaining = res.ttsCreditsRemaining ?: accountState.ttsCreditsRemaining,
+                        autoAssembleCreditsRemaining = res.autoAssembleCreditsRemaining ?: accountState.autoAssembleCreditsRemaining,
                         statusMessage = if (silent) accountState.statusMessage else "Profile updated.",
                         isError = if (silent) accountState.isError else false,
                     )
@@ -324,7 +328,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = null,
-                        creditsRemaining = null,
+                        ttsCreditsRemaining = null,
+                        autoAssembleCreditsRemaining = null,
                         statusMessage = if (silent) null else res.message,
                         isError = !silent,
                     )
@@ -349,7 +354,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = res.session.profile,
-                        creditsRemaining = supabase.currentCreditsRemaining(),
+                        ttsCreditsRemaining = supabase.currentTtsCreditsRemaining(),
+                        autoAssembleCreditsRemaining = supabase.currentAutoAssembleCreditsRemaining(),
                         statusMessage = "Welcome back, ${res.session.profile.effectiveName}!",
                         isError = false,
                     )
@@ -375,7 +381,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = res.session.profile,
-                        creditsRemaining = supabase.currentCreditsRemaining(),
+                        ttsCreditsRemaining = supabase.currentTtsCreditsRemaining(),
+                        autoAssembleCreditsRemaining = supabase.currentAutoAssembleCreditsRemaining(),
                         statusMessage = "Account created! Welcome, ${res.session.profile.effectiveName}.",
                         isError = false,
                     )
@@ -401,7 +408,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = res.profile,
-                        creditsRemaining = res.creditsRemaining ?: accountState.creditsRemaining,
+                        ttsCreditsRemaining = res.ttsCreditsRemaining ?: accountState.ttsCreditsRemaining,
+                        autoAssembleCreditsRemaining = res.autoAssembleCreditsRemaining ?: accountState.autoAssembleCreditsRemaining,
                         statusMessage = "Display name updated.",
                         isError = false,
                     )
@@ -411,7 +419,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     accountState = accountState.copy(
                         busy = false,
                         profile = null,
-                        creditsRemaining = null,
+                        ttsCreditsRemaining = null,
+                        autoAssembleCreditsRemaining = null,
                         statusMessage = res.message,
                         isError = true,
                     )
@@ -430,7 +439,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
             accountState = accountState.copy(
                 busy = false,
                 profile = null,
-                creditsRemaining = null,
+                ttsCreditsRemaining = null,
+                autoAssembleCreditsRemaining = null,
                 statusMessage = "Signed out.",
                 isError = false,
             )
@@ -468,19 +478,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
     override val accountProfile: UserProfile?
         get() = accountState.profile
 
-    override val creditsRemaining: Long?
-        get() = accountState.creditsRemaining
+    override val ttsCreditsRemaining: Long?
+        get() = accountState.ttsCreditsRemaining
 
-    override fun onCreditsUpdated(credits: Long?) {
-        if (credits != null) {
-            accountState = accountState.copy(creditsRemaining = credits)
+    override val autoAssembleCreditsRemaining: Long?
+        get() = accountState.autoAssembleCreditsRemaining
+
+    override fun onTtsCreditsUpdated(ttsCredits: Long?) {
+        if (ttsCredits != null) {
+            accountState = accountState.copy(ttsCreditsRemaining = ttsCredits)
         }
         refreshAccountProfile(silent = true)
+    }
+
+    override fun onAutoAssembleCreditsUpdated(autoAssembleCredits: Long?) {
+        if (autoAssembleCredits != null) {
+            accountState = accountState.copy(autoAssembleCreditsRemaining = autoAssembleCredits)
+        }
+        refreshAccountProfile(silent = true)
+    }
+
+    override fun openBuyCredit() {
+        show(Screen.BuyCredit)
     }
 
     // ---- navigation ----
 
     fun show(s: Screen) {
+        if (s == Screen.BuyCredit && screen != Screen.BuyCredit) {
+            buyCreditReturnScreen = screen
+        }
         screen = s
     }
 
@@ -488,7 +515,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         screen = when (screen) {
             Screen.About -> Screen.Settings
             Screen.Licences -> Screen.About
-            Screen.BuyCredit -> Screen.Settings
+            Screen.BuyCredit -> if (buyCreditReturnScreen == Screen.Editor && editor == null) Screen.Home else buyCreditReturnScreen
             Screen.Settings -> Screen.Home
             Screen.Export -> if (editor != null) Screen.Editor else Screen.Home
             else -> Screen.Home

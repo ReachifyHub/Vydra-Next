@@ -58,10 +58,16 @@ data class SupabaseSession(
     val profile: UserProfile,
 )
 
+data class CreditBalances(
+    val ttsCreditsRemaining: Long? = null,
+    val autoAssembleCreditsRemaining: Long? = null,
+)
+
 data class AccountState(
     val configured: Boolean = false,
     val profile: UserProfile? = null,
-    val creditsRemaining: Long? = null,
+    val ttsCreditsRemaining: Long? = null,
+    val autoAssembleCreditsRemaining: Long? = null,
     val busy: Boolean = false,
     val statusMessage: String? = null,
     val isError: Boolean = false,
@@ -81,7 +87,11 @@ sealed interface SupabaseAuthResult {
 }
 
 sealed interface SupabaseProfileResult {
-    data class Loaded(val profile: UserProfile, val creditsRemaining: Long? = null) : SupabaseProfileResult
+    data class Loaded(
+        val profile: UserProfile,
+        val ttsCreditsRemaining: Long? = null,
+        val autoAssembleCreditsRemaining: Long? = null,
+    ) : SupabaseProfileResult
     data class AuthRequired(val message: String) : SupabaseProfileResult
     data class Error(val message: String) : SupabaseProfileResult
 }
@@ -110,14 +120,18 @@ data class VoicePreviewPayload(
 )
 
 sealed interface TtsGenerateResult {
-    data class Success(val file: File, val creditsRemaining: Long? = null) : TtsGenerateResult
+    data class Success(val file: File, val ttsCreditsRemaining: Long? = null) : TtsGenerateResult
     data class InsufficientCredits(val message: String) : TtsGenerateResult
     data class AuthRequired(val message: String) : TtsGenerateResult
     data class Error(val message: String) : TtsGenerateResult
 }
 
 sealed interface CaptionsGenerateResult {
-    data class Success(val transcript: TranscriptData) : CaptionsGenerateResult
+    data class Success(
+        val transcript: TranscriptData,
+        val autoAssembleCreditsRemaining: Long? = null,
+    ) : CaptionsGenerateResult
+    data class InsufficientCredits(val message: String) : CaptionsGenerateResult
     data class AuthRequired(val message: String) : CaptionsGenerateResult
     data class Error(
         val message: String,
@@ -162,12 +176,25 @@ class SupabaseService(context: Context) {
 
     fun currentProfile(): UserProfile? = currentSession()?.profile
 
-    fun currentCreditsRemaining(): Long? =
-        if (currentSession() != null && prefs.contains(KEY_CREDITS_REMAINING)) {
-            prefs.getLong(KEY_CREDITS_REMAINING, 0L)
+    fun currentTtsCreditsRemaining(): Long? =
+        if (currentSession() != null && prefs.contains(KEY_TTS_CREDITS_REMAINING)) {
+            prefs.getLong(KEY_TTS_CREDITS_REMAINING, 0L)
         } else {
             null
         }
+
+    fun currentAutoAssembleCreditsRemaining(): Long? =
+        if (currentSession() != null && prefs.contains(KEY_AUTO_ASSEMBLE_CREDITS_REMAINING)) {
+            prefs.getLong(KEY_AUTO_ASSEMBLE_CREDITS_REMAINING, 0L)
+        } else {
+            null
+        }
+
+    fun currentCreditBalances(): CreditBalances =
+        CreditBalances(
+            ttsCreditsRemaining = currentTtsCreditsRemaining(),
+            autoAssembleCreditsRemaining = currentAutoAssembleCreditsRemaining(),
+        )
 
     suspend fun signOut() {
         val session = currentSession()
@@ -200,13 +227,15 @@ class SupabaseService(context: Context) {
             .remove(KEY_EMAIL_CONFIRMED)
             .remove(KEY_EXPIRES_AT)
             .remove(KEY_CREDITS_REMAINING)
+            .remove(KEY_TTS_CREDITS_REMAINING)
+            .remove(KEY_AUTO_ASSEMBLE_CREDITS_REMAINING)
             .apply()
     }
 
     suspend fun signIn(email: String, password: String): SupabaseAuthResult = withContext(Dispatchers.IO) {
         val status = configStatus()
         if (!status.isConfigured) {
-            return@withContext SupabaseAuthResult.Error("Supabase is not configured.")
+            return@withContext SupabaseAuthResult.Error("Account service is not configured.")
         }
         val key = BuildConfig.SUPABASE_PUBLISHABLE_KEY.trim()
         val trimmedEmail = email.trim()
@@ -224,9 +253,9 @@ class SupabaseService(context: Context) {
             )
             if (res.code in 200..299) {
                 val session = parseSessionJson(res.body, fallbackEmail = trimmedEmail)
-                    ?: return@runCatching SupabaseAuthResult.Error("Invalid auth response from Supabase.")
+                    ?: return@runCatching SupabaseAuthResult.Error("Invalid sign-in response.")
                 saveSession(session)
-                fetchCreditsRemainingInternal(status.url, key, session)?.let(::saveCreditsRemaining)
+                fetchCreditBalancesInternal(status.url, key, session)?.let(::saveCreditBalances)
                 SupabaseAuthResult.SignedIn(session)
             } else {
                 SupabaseAuthResult.Error(parseErrorMessage(res.body, res.code))
@@ -243,7 +272,7 @@ class SupabaseService(context: Context) {
     ): SupabaseAuthResult = withContext(Dispatchers.IO) {
         val status = configStatus()
         if (!status.isConfigured) {
-            return@withContext SupabaseAuthResult.Error("Supabase is not configured.")
+            return@withContext SupabaseAuthResult.Error("Account service is not configured.")
         }
         val key = BuildConfig.SUPABASE_PUBLISHABLE_KEY.trim()
         val trimmedEmail = email.trim()
@@ -266,7 +295,7 @@ class SupabaseService(context: Context) {
                 val session = parseSessionJson(res.body, fallbackEmail = trimmedEmail, fallbackName = cleanName)
                 if (session != null) {
                     saveSession(session)
-                    fetchCreditsRemainingInternal(status.url, key, session)?.let(::saveCreditsRemaining)
+                    fetchCreditBalancesInternal(status.url, key, session)?.let(::saveCreditBalances)
                     SupabaseAuthResult.SignedIn(session)
                 } else {
                     SupabaseAuthResult.ConfirmationPending(
@@ -284,7 +313,7 @@ class SupabaseService(context: Context) {
     suspend fun fetchProfile(): SupabaseProfileResult = withContext(Dispatchers.IO) {
         val status = configStatus()
         if (!status.isConfigured) {
-            return@withContext SupabaseProfileResult.Error("Supabase is not configured.")
+            return@withContext SupabaseProfileResult.Error("Account service is not configured.")
         }
         val key = BuildConfig.SUPABASE_PUBLISHABLE_KEY.trim()
         val existing = currentSession()
@@ -311,9 +340,13 @@ class SupabaseService(context: Context) {
                     val parsed = parseUserProfileJson(res.body, fallbackEmail = session.profile.email)
                         ?: return@runCatching SupabaseProfileResult.Error("Could not read user profile.")
                     saveSession(session.copy(profile = parsed))
-                    val credits = fetchCreditsRemainingInternal(status.url, key, session)
-                    if (credits != null) saveCreditsRemaining(credits)
-                    SupabaseProfileResult.Loaded(parsed, credits ?: currentCreditsRemaining())
+                    val balances = fetchCreditBalancesInternal(status.url, key, session)
+                    if (balances != null) saveCreditBalances(balances)
+                    SupabaseProfileResult.Loaded(
+                        profile = parsed,
+                        ttsCreditsRemaining = balances?.ttsCreditsRemaining ?: currentTtsCreditsRemaining(),
+                        autoAssembleCreditsRemaining = balances?.autoAssembleCreditsRemaining ?: currentAutoAssembleCreditsRemaining(),
+                    )
                 }
                 else -> SupabaseProfileResult.Error(parseErrorMessage(res.body, res.code))
             }
@@ -322,24 +355,24 @@ class SupabaseService(context: Context) {
         }
     }
 
-    suspend fun fetchCreditsRemaining(): Long? = withContext(Dispatchers.IO) {
+    suspend fun fetchCreditBalances(): CreditBalances? = withContext(Dispatchers.IO) {
         val status = configStatus()
         if (!status.isConfigured) return@withContext null
         val key = BuildConfig.SUPABASE_PUBLISHABLE_KEY.trim()
         val existing = currentSession() ?: return@withContext null
         val session = ensureFreshSession(status.url, key, existing) ?: return@withContext null
-        val credits = fetchCreditsRemainingInternal(status.url, key, session)
-        if (credits != null) saveCreditsRemaining(credits)
-        credits
+        val balances = fetchCreditBalancesInternal(status.url, key, session)
+        if (balances != null) saveCreditBalances(balances)
+        balances
     }
 
-    private fun fetchCreditsRemainingInternal(
+    private fun fetchCreditBalancesInternal(
         baseUrl: String,
         apiKey: String,
         session: SupabaseSession,
-    ): Long? {
+    ): CreditBalances? {
         val encodedId = URLEncoder.encode(session.profile.userId, "UTF-8")
-        val url = "$baseUrl/rest/v1/profiles?id=eq.$encodedId&select=transcription_credits_remaining"
+        val url = "$baseUrl/rest/v1/profiles?id=eq.$encodedId&select=tts_credits_remaining,auto_assemble_credits_remaining"
         val res = runCatching {
             request(
                 method = "GET",
@@ -350,13 +383,13 @@ class SupabaseService(context: Context) {
             )
         }.getOrNull() ?: return null
         if (res.code !in 200..299) return null
-        return parseCreditsRemainingJson(res.body)
+        return parseCreditBalancesJson(res.body)
     }
 
     suspend fun updateDisplayName(newName: String): SupabaseProfileResult = withContext(Dispatchers.IO) {
         val status = configStatus()
         if (!status.isConfigured) {
-            return@withContext SupabaseProfileResult.Error("Supabase is not configured.")
+            return@withContext SupabaseProfileResult.Error("Account service is not configured.")
         }
         val key = BuildConfig.SUPABASE_PUBLISHABLE_KEY.trim()
         val existing = currentSession()
@@ -391,9 +424,13 @@ class SupabaseService(context: Context) {
                         fallbackName = cleanName,
                     ) ?: session.profile.copy(displayName = cleanName)
                     saveSession(session.copy(profile = parsed))
-                    val credits = fetchCreditsRemainingInternal(status.url, key, session)
-                    if (credits != null) saveCreditsRemaining(credits)
-                    SupabaseProfileResult.Loaded(parsed, credits ?: currentCreditsRemaining())
+                    val balances = fetchCreditBalancesInternal(status.url, key, session)
+                    if (balances != null) saveCreditBalances(balances)
+                    SupabaseProfileResult.Loaded(
+                        profile = parsed,
+                        ttsCreditsRemaining = balances?.ttsCreditsRemaining ?: currentTtsCreditsRemaining(),
+                        autoAssembleCreditsRemaining = balances?.autoAssembleCreditsRemaining ?: currentAutoAssembleCreditsRemaining(),
+                    )
                 }
                 else -> SupabaseProfileResult.Error(parseErrorMessage(res.body, res.code))
             }
@@ -659,10 +696,13 @@ class SupabaseService(context: Context) {
                 res.code == 402 -> {
                     val bodyText = res.bytes.toString(Charsets.UTF_8)
                     val parsed = parseErrorMessage(bodyText, 402)
-                    val msg = if (parsed.startsWith("Supabase error")) {
-                        "Insufficient credits to generate speech."
-                    } else {
-                        parsed
+                    val lower = parsed.lowercase(Locale.US)
+                    val msg = when {
+                        parsed.startsWith("Supabase error") -> "Not enough TTS credits to generate speech."
+                        "tts" in lower -> parsed
+                        "credit" in lower || "insufficient" in lower || "not enough" in lower ->
+                            "Not enough TTS credits to generate speech."
+                        else -> "Not enough TTS credits to generate speech."
                     }
                     TtsGenerateResult.InsufficientCredits(msg)
                 }
@@ -681,11 +721,11 @@ class SupabaseService(context: Context) {
                     val outFile = nextSpeechOutputFile(outDir, resolved.extension)
                     writeAtomic(outFile, resolved.audioBytes)
 
-                    val updatedCredits = resolved.creditsRemaining
-                        ?: fetchCreditsRemainingInternal(status.url, key, session)
-                    if (updatedCredits != null) saveCreditsRemaining(updatedCredits)
+                    val refreshedTts = resolved.ttsCreditsRemaining
+                        ?: fetchCreditBalancesInternal(status.url, key, session)?.ttsCreditsRemaining
+                    if (refreshedTts != null) saveTtsCreditsRemaining(refreshedTts)
 
-                    TtsGenerateResult.Success(file = outFile, creditsRemaining = updatedCredits)
+                    TtsGenerateResult.Success(file = outFile, ttsCreditsRemaining = refreshedTts)
                 }
                 else -> {
                     val bodyText = res.bytes.toString(Charsets.UTF_8)
@@ -727,7 +767,7 @@ class SupabaseService(context: Context) {
     ): CaptionsGenerateResult = withContext(Dispatchers.IO) {
         val status = configStatus()
         if (!status.isConfigured) {
-            return@withContext CaptionsGenerateResult.Error("Supabase is not configured.")
+            return@withContext CaptionsGenerateResult.Error("Caption service is not configured.")
         }
         val key = BuildConfig.SUPABASE_PUBLISHABLE_KEY.trim()
         val existing = currentSession() ?: run {
@@ -743,7 +783,7 @@ class SupabaseService(context: Context) {
                 hasAuthSession = false,
                 upsert = false,
             )
-            return@withContext CaptionsGenerateResult.AuthRequired("Storage authentication failed: Sign in in Settings to generate captions.")
+            return@withContext CaptionsGenerateResult.AuthRequired("Sign in in Settings to generate captions.")
         }
         val session = ensureFreshSession(status.url, key, existing) ?: run {
             clearLocalSession()
@@ -759,7 +799,7 @@ class SupabaseService(context: Context) {
                 hasAuthSession = false,
                 upsert = false,
             )
-            return@withContext CaptionsGenerateResult.AuthRequired("Storage authentication failed: Session expired. Please sign in again.")
+            return@withContext CaptionsGenerateResult.AuthRequired("Session expired. Please sign in again.")
         }
         if (isCancelled()) return@withContext CaptionsGenerateResult.Error("cancelled")
 
@@ -783,7 +823,7 @@ class SupabaseService(context: Context) {
 
         try {
             if (isCancelled()) return@withContext CaptionsGenerateResult.Error("cancelled")
-            onStage(0.28, "Uploading audio for captions…")
+            onStage(0.28, "Generating")
 
             var activeSession = session
             var uploadOutcome = uploadAudioAndSignForTranscription(
@@ -820,7 +860,7 @@ class SupabaseService(context: Context) {
             }
 
             if (isCancelled()) return@withContext CaptionsGenerateResult.Error("cancelled")
-            onStage(0.50, "Transcribing with WhisperX…")
+            onStage(0.50, "Generating")
 
             val cleanLang = language.trim().lowercase(Locale.US)
             val bodyObj = JSONObject()
@@ -854,10 +894,7 @@ class SupabaseService(context: Context) {
                     if (providerStatus != null && providerStatus in 400..499 && providerStatus != 429) {
                         break
                     }
-                    onStage(
-                        0.55 + attemptIdx * 0.08,
-                        if (attemptIdx == 0) "Waking transcription service…" else "Retrying WhisperX…",
-                    )
+                    onStage(0.55 + attemptIdx * 0.08, "Generating")
                     delay(backoffMs)
                     if (isCancelled()) return@runCatching CaptionsGenerateResult.Error("cancelled")
                     res = request(
@@ -872,6 +909,17 @@ class SupabaseService(context: Context) {
 
                 if (isCancelled()) return@runCatching CaptionsGenerateResult.Error("cancelled")
                 when {
+                    res.code == 402 -> {
+                        val parsed = parseErrorMessage(res.body, 402)
+                        val lower = parsed.lowercase(Locale.US)
+                        val msg = when {
+                            "tts" in lower -> "Not enough Auto Assemble credits."
+                            parsed.startsWith("Supabase error") -> "Not enough Auto Assemble credits."
+                            "auto assemble" in lower -> parsed
+                            else -> "Not enough Auto Assemble credits."
+                        }
+                        CaptionsGenerateResult.InsufficientCredits(msg)
+                    }
                     res.code == 401 || res.code == 403 -> {
                         val (errCode, errMsg) = parseSupabaseStorageError(res.code, res.body)
                         logCaptionDiagnostic(
@@ -886,7 +934,7 @@ class SupabaseService(context: Context) {
                             hasAuthSession = activeSession.accessToken.isNotBlank(),
                             upsert = false,
                         )
-                        CaptionsGenerateResult.AuthRequired("Storage authentication failed: Please sign in again to generate captions.")
+                        CaptionsGenerateResult.AuthRequired("Please sign in again to generate captions.")
                     }
                     res.code in 200..299 -> {
                         val parsed = parseWhisperCaptionsJson(
@@ -897,9 +945,13 @@ class SupabaseService(context: Context) {
                             audioAssetId = audioAssetId,
                         )
                         if (parsed == null || (parsed.segments.isEmpty() && parsed.fullTranscript.isBlank())) {
-                            CaptionsGenerateResult.Error("WhisperX request failed: No spoken speech or valid timestamps were returned.")
+                            CaptionsGenerateResult.Error("Caption generation failed: No spoken speech or valid timestamps were returned.")
                         } else {
-                            CaptionsGenerateResult.Success(parsed)
+                            val responseAaCredits = parseTranscribedAutoAssembleCredits(res.body)
+                            val refreshedAaCredits = responseAaCredits
+                                ?: fetchCreditBalancesInternal(status.url, key, activeSession)?.autoAssembleCreditsRemaining
+                            if (refreshedAaCredits != null) saveAutoAssembleCreditsRemaining(refreshedAaCredits)
+                            CaptionsGenerateResult.Success(parsed, refreshedAaCredits)
                         }
                     }
                     else -> {
@@ -940,8 +992,8 @@ class SupabaseService(context: Context) {
                 }
             }.getOrElse { ex ->
                 if (ex is CancellationException) throw ex
-                val detail = ex.message ?: "Network error contacting WhisperX"
-                val categorized = "WhisperX request failed: $detail"
+                val detail = ex.message ?: "Network error during caption generation"
+                val categorized = "Caption generation failed: $detail"
                 logCaptionDiagnostic(
                     level = Log.ERROR,
                     message = categorized,
@@ -1289,7 +1341,7 @@ class SupabaseService(context: Context) {
         val audioBytes: ByteArray,
         val extension: String,
         val samplePath: String? = null,
-        val creditsRemaining: Long? = null,
+        val ttsCreditsRemaining: Long? = null,
     )
 
     private fun resolveAudioPayload(
@@ -1311,7 +1363,7 @@ class SupabaseService(context: Context) {
         }
 
         val json = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }.getOrNull() ?: return null
-        val credits = extractCreditsFromObject(json)
+        val credits = extractTtsCreditsFromObject(json, allowGenericFallback = true)
         val samplePath = json.optString("sample_path", "").trim().takeIf { it.isNotEmpty() && !it.equals("null", true) }
         val formatHint = json.optString("format", "")
             .ifBlank { json.optString("mime_type", "") }
@@ -1447,8 +1499,19 @@ class SupabaseService(context: Context) {
             .apply()
     }
 
-    private fun saveCreditsRemaining(credits: Long) {
-        prefs.edit().putLong(KEY_CREDITS_REMAINING, credits).apply()
+    private fun saveCreditBalances(balances: CreditBalances) {
+        val editor = prefs.edit()
+        balances.ttsCreditsRemaining?.let { editor.putLong(KEY_TTS_CREDITS_REMAINING, it) }
+        balances.autoAssembleCreditsRemaining?.let { editor.putLong(KEY_AUTO_ASSEMBLE_CREDITS_REMAINING, it) }
+        editor.apply()
+    }
+
+    private fun saveTtsCreditsRemaining(credits: Long) {
+        prefs.edit().putLong(KEY_TTS_CREDITS_REMAINING, credits).apply()
+    }
+
+    private fun saveAutoAssembleCreditsRemaining(credits: Long) {
+        prefs.edit().putLong(KEY_AUTO_ASSEMBLE_CREDITS_REMAINING, credits).apply()
     }
 
     private fun request(
@@ -1564,6 +1627,8 @@ class SupabaseService(context: Context) {
         private const val KEY_EMAIL_CONFIRMED = "email_confirmed"
         private const val KEY_EXPIRES_AT = "expires_at_sec"
         private const val KEY_CREDITS_REMAINING = "credits_remaining"
+        private const val KEY_TTS_CREDITS_REMAINING = "tts_credits_remaining"
+        private const val KEY_AUTO_ASSEMBLE_CREDITS_REMAINING = "auto_assemble_credits_remaining"
         private const val PLACEHOLDER_KEY = "YOUR_SUPABASE_PUBLISHABLE_KEY"
 
         data class AudioUploadSpec(
@@ -1770,7 +1835,7 @@ class SupabaseService(context: Context) {
                     "policy" in msgLower -> "Storage permission denied$suffix"
 
                 stage == "SIGN" -> "Signed URL creation failed$suffix"
-                stage == "WHISPERX" -> "WhisperX request failed$suffix"
+                stage == "WHISPERX" -> "Caption generation failed$suffix"
                 else -> "Upload failed$suffix"
             }
         }
@@ -1786,26 +1851,59 @@ class SupabaseService(context: Context) {
         fun formatCredits(credits: Long): String =
             NumberFormat.getIntegerInstance(Locale.US).format(credits)
 
-        fun parseCreditsRemainingJson(body: String): Long? {
+        fun parseCreditBalancesJson(body: String): CreditBalances? {
             val trimmed = body.trim()
             if (trimmed.isEmpty()) return null
-            if (trimmed.startsWith("[")) {
+            val obj = if (trimmed.startsWith("[")) {
                 val arr = runCatching { JSONArray(trimmed) }.getOrNull() ?: return null
                 if (arr.length() == 0) return null
-                val obj = arr.optJSONObject(0) ?: return null
-                return extractCreditsFromObject(obj)
+                arr.optJSONObject(0) ?: return null
+            } else {
+                runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
             }
-            val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
-            return extractCreditsFromObject(obj)
+            val tts = extractTtsCreditsFromObject(obj, allowGenericFallback = false)
+            val aa = extractAutoAssembleCreditsFromObject(obj, allowGenericFallback = false)
+            if (tts == null && aa == null) return null
+            return CreditBalances(ttsCreditsRemaining = tts, autoAssembleCreditsRemaining = aa)
         }
 
-        private fun extractCreditsFromObject(obj: JSONObject): Long? {
-            val keys = listOf("transcription_credits_remaining", "credits_remaining", "remaining_credits")
+        internal fun parseTranscribedAutoAssembleCredits(body: String): Long? {
+            val trimmed = body.trim()
+            if (trimmed.isEmpty()) return null
+            val obj = if (trimmed.startsWith("[")) {
+                val arr = runCatching { JSONArray(trimmed) }.getOrNull() ?: return null
+                if (arr.length() == 0) return null
+                arr.optJSONObject(0) ?: return null
+            } else {
+                runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+            }
+            return extractAutoAssembleCreditsFromObject(obj, allowGenericFallback = true)
+        }
+
+        private fun extractLongFromKeys(obj: JSONObject, keys: List<String>): Long? {
             for (k in keys) {
                 if (obj.has(k) && !obj.isNull(k)) {
                     val v = obj.optLong(k, Long.MIN_VALUE)
                     if (v != Long.MIN_VALUE) return v
                 }
+            }
+            return null
+        }
+
+        private fun extractTtsCreditsFromObject(obj: JSONObject, allowGenericFallback: Boolean): Long? {
+            val primary = listOf("tts_credits_remaining", "ttsCreditsRemaining")
+            extractLongFromKeys(obj, primary)?.let { return it }
+            if (allowGenericFallback) {
+                extractLongFromKeys(obj, listOf("credits_remaining", "remaining_credits"))?.let { return it }
+            }
+            return null
+        }
+
+        private fun extractAutoAssembleCreditsFromObject(obj: JSONObject, allowGenericFallback: Boolean): Long? {
+            val primary = listOf("auto_assemble_credits_remaining", "autoAssembleCreditsRemaining")
+            extractLongFromKeys(obj, primary)?.let { return it }
+            if (allowGenericFallback) {
+                extractLongFromKeys(obj, listOf("credits_remaining", "remaining_credits"))?.let { return it }
             }
             return null
         }

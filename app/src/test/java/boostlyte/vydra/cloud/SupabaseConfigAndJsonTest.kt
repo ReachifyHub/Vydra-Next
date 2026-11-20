@@ -100,12 +100,32 @@ class SupabaseConfigAndJsonTest {
 
     @Test
     fun creditsParsingAndFormattingWork() {
-        assertEquals(500_000L, SupabaseService.parseCreditsRemainingJson("""[{"transcription_credits_remaining":500000}]"""))
-        assertEquals(0L, SupabaseService.parseCreditsRemainingJson("""[{"transcription_credits_remaining":0}]"""))
-        assertEquals(12_345L, SupabaseService.parseCreditsRemainingJson("""{"credits_remaining":12345}"""))
-        assertEquals(null, SupabaseService.parseCreditsRemainingJson("""[]"""))
-        assertEquals("500,000", SupabaseService.formatCredits(500_000L))
-        assertEquals("5,000", SupabaseService.formatCredits(5_000L))
+        val split = SupabaseService.parseCreditBalancesJson(
+            """[{"tts_credits_remaining":350000,"auto_assemble_credits_remaining":150000}]""",
+        )
+        assertNotNull(split)
+        assertEquals(350_000L, split!!.ttsCreditsRemaining)
+        assertEquals(150_000L, split.autoAssembleCreditsRemaining)
+
+        val zeroed = SupabaseService.parseCreditBalancesJson(
+            """[{"tts_credits_remaining":0,"auto_assemble_credits_remaining":0}]""",
+        )
+        assertNotNull(zeroed)
+        assertEquals(0L, zeroed!!.ttsCreditsRemaining)
+        assertEquals(0L, zeroed.autoAssembleCreditsRemaining)
+
+        // Legacy transcription_credits_remaining alone is ignored for split profile balances
+        assertEquals(
+            null,
+            SupabaseService.parseCreditBalancesJson("""[{"transcription_credits_remaining":500000}]"""),
+        )
+        assertEquals(
+            149_990L,
+            SupabaseService.parseTranscribedAutoAssembleCredits("""{"auto_assemble_credits_remaining":149990}"""),
+        )
+        assertEquals(null, SupabaseService.parseCreditBalancesJson("""[]"""))
+        assertEquals("350,000", SupabaseService.formatCredits(350_000L))
+        assertEquals("150,000", SupabaseService.formatCredits(150_000L))
     }
 
     @Test
@@ -440,7 +460,7 @@ class SupabaseConfigAndJsonTest {
         assertEquals("whisperx_failed", wxCode)
         assertEquals("ffmpeg decode failed [upstream 500]", wxMsg)
         assertEquals(
-            "WhisperX request failed (ffmpeg decode failed [upstream 500])",
+            "Caption generation failed (ffmpeg decode failed [upstream 500])",
             SupabaseService.classifyStorageFailure("WHISPERX", 502, wxCode, wxMsg),
         )
 
@@ -450,10 +470,9 @@ class SupabaseConfigAndJsonTest {
         )
         assertEquals("whisperx_failed", wx422Code)
         assertEquals("whisperx_failed [upstream 422]", wx422Msg)
-        assertTrue(
-            SupabaseService.classifyStorageFailure("WHISPERX", 502, wx422Code, wx422Msg)
-                .contains("upstream 422"),
-        )
+        val classified422 = SupabaseService.classifyStorageFailure("WHISPERX", 502, wx422Code, wx422Msg)
+        assertTrue(classified422.startsWith("Caption generation failed"))
+        assertTrue(classified422.contains("upstream 422"))
         assertTrue(
             SupabaseService.classifyStorageFailure("UPLOAD", 500, "500", "internal error")
                 .startsWith("Upload failed"),

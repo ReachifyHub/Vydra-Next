@@ -80,8 +80,13 @@ internal fun openExternalUrl(ctx: Context, url: String, onError: (String) -> Uni
     }
 }
 
-private fun openWhatsAppPurchase(ctx: Context, email: String, onError: (String) -> Unit) {
-    val (appUri, webUri) = AppUpdateService.buildWhatsAppPurchaseUrls(email)
+private fun openWhatsAppPurchase(
+    ctx: Context,
+    email: String,
+    pkg: AppUpdateService.PurchasePackage,
+    onError: (String) -> Unit,
+) {
+    val (appUri, webUri) = AppUpdateService.buildWhatsAppPurchaseUrls(email, pkg)
     try {
         val appIntent = Intent(Intent.ACTION_VIEW, Uri.parse(appUri))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -137,81 +142,56 @@ private fun openUnknownSourcesSettings(ctx: Context, vm: AppViewModel) {
 @Composable
 fun BuyCreditScreen(vm: AppViewModel) {
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var emailError by remember { mutableStateOf<String?>(null) }
 
-    Page("Get Vydra Premium", { vm.back() }, "screen_buy_credit") {
-        // Pricing card
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
-                .background(Fc.Layer1)
-                .border(1.dp, Fc.Hairline, RoundedCornerShape(20.dp))
-                .padding(20.dp),
-        ) {
-            Box(
-                Modifier
-                    .clip(CircleShape)
-                    .background(Fc.Accent.copy(alpha = 0.16f))
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-            ) {
-                Text("Promo price", style = FcType.Badge, color = Fc.AccentLight)
-            }
-            Spacer(Modifier.height(14.dp))
-            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = "₦5,000",
-                    style = FcType.PanelTitle.copy(fontFamily = Inter, fontSize = 32.sp, fontWeight = FontWeight.Bold),
-                    color = Fc.Title,
-                    modifier = Modifier.testTag("buy_credit_promo_price"),
-                )
-                Text(
-                    text = "₦8,000",
-                    style = FcType.Header.copy(textDecoration = TextDecoration.LineThrough),
-                    color = Fc.Detail,
-                    modifier = Modifier.padding(bottom = 4.dp).testTag("buy_credit_original_price"),
-                )
+    DisposableEffect(lifecycleOwner, vm.accountState.profile?.userId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && vm.accountState.profile != null) {
+                vm.refreshAccountProfile(silent = true)
             }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
-        Spacer(Modifier.height(16.dp))
+    fun startWhatsAppPurchase(pkg: AppUpdateService.PurchasePackage) {
+        val userEmail = vm.accountState.profile?.email?.trim()?.takeIf { it.isNotEmpty() }
+            ?: vm.supabase.currentProfile()?.email?.trim()?.takeIf { it.isNotEmpty() }
+        if (userEmail == null) {
+            emailError = "We couldn't find your Vydra account email.\nPlease sign in again and try again."
+        } else {
+            emailError = null
+            openWhatsAppPurchase(ctx, userEmail, pkg) { msg ->
+                emailError = msg
+                vm.tell(msg)
+            }
+        }
+    }
 
-        // Package benefits card
-        Column(
+    Page("Buy Credits & Plans", { vm.back() }, "screen_buy_credit") {
+        // Monthly validity notice
+        Row(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
+                .clip(RoundedCornerShape(12.dp))
                 .background(Fc.Layer1)
-                .border(1.dp, Fc.Hairline, RoundedCornerShape(20.dp))
-                .padding(20.dp),
+                .border(1.dp, Fc.Hairline, RoundedCornerShape(12.dp))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("What you get", style = FcType.Header, color = Fc.Title)
-            Spacer(Modifier.height(14.dp))
-            val benefits = listOf(
-                "Auto Assemble",
-                "500,000 TTS credits",
-                "Access to premium features",
+            GlyphIcon(LucideIcons.WandSparkles.glyph(), Fc.AccentLight, size = 16.dp)
+            Spacer(Modifier.width(10.dp))
+            Text(
+                "Monthly packages · Credits valid for 30 days",
+                style = FcType.BodySmall,
+                color = Fc.Body,
+                modifier = Modifier.testTag("buy_credit_validity_banner"),
             )
-            benefits.forEachIndexed { index, benefit ->
-                if (index > 0) Spacer(Modifier.height(12.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .background(Fc.Accent.copy(alpha = 0.16f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        GlyphIcon(LucideIcons.Check.glyph(), Fc.AccentLight, size = 14.dp)
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Text(benefit, style = FcType.Body, color = Fc.Body)
-                }
-            }
         }
 
         emailError?.let { err ->
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
             Text(
                 text = err,
                 style = FcType.BodySmall,
@@ -220,23 +200,307 @@ fun BuyCreditScreen(vm: AppViewModel) {
             )
         }
 
-        Spacer(Modifier.height(24.dp))
-        PrimaryButton(
-            text = "Purchase for ₦5,000",
-            onClick = {
-                val userEmail = vm.accountState.profile?.email?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: vm.supabase.currentProfile()?.email?.trim()?.takeIf { it.isNotEmpty() }
-                if (userEmail == null) {
-                    emailError = "We couldn't find your Vydra account email.\nPlease sign in again and try again."
-                } else {
-                    emailError = null
-                    openWhatsAppPurchase(ctx, userEmail) { msg ->
-                        emailError = msg
-                        vm.tell(msg)
+        Spacer(Modifier.height(16.dp))
+
+        // Package 1 — Vydra Premium
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(Fc.Layer1)
+                .border(1.5.dp, Fc.Accent.copy(alpha = 0.65f), RoundedCornerShape(20.dp))
+                .padding(20.dp)
+                .testTag("buy_credit_premium_card"),
+        ) {
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .background(Fc.Accent.copy(alpha = 0.16f))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text("BEST VALUE", style = FcType.Badge, color = Fc.AccentLight)
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("Vydra Premium", style = FcType.Header, color = Fc.Title)
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "₦5,000",
+                    style = FcType.PanelTitle.copy(fontFamily = Inter, fontSize = 32.sp, fontWeight = FontWeight.Bold),
+                    color = Fc.Title,
+                    modifier = Modifier.testTag("buy_credit_promo_price"),
+                )
+                Text(
+                    text = "/ month",
+                    style = FcType.BodySmall,
+                    color = Fc.Secondary,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+                Text(
+                    text = "₦8,000",
+                    style = FcType.Header.copy(textDecoration = TextDecoration.LineThrough),
+                    color = Fc.Detail,
+                    modifier = Modifier.padding(bottom = 5.dp).testTag("buy_credit_original_price"),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Everything you need to turn an idea into a finished video.",
+                style = FcType.BodySmall,
+                color = Fc.Body,
+            )
+
+            Spacer(Modifier.height(14.dp))
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Fc.Raised)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Package includes:", style = FcType.Label, color = Fc.Secondary)
+                SplitCreditRow(
+                    title = "350,000 TTS Credits",
+                    subtitle = "1 credit = 1 TTS character",
+                )
+                SplitCreditRow(
+                    title = "150,000 Auto Assemble Credits",
+                    subtitle = "Used for Auto Assemble voiceover timing/caption generation",
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+            val premiumFeatures = listOf(
+                "Auto Assemble",
+                "Premium features",
+                "30 days of credit validity",
+            )
+            premiumFeatures.forEachIndexed { index, item ->
+                if (index > 0) Spacer(Modifier.height(10.dp))
+                PackageChecklistRow(item)
+            }
+
+            Spacer(Modifier.height(18.dp))
+            PrimaryButton(
+                text = "Purchase Vydra Premium — ₦5,000",
+                onClick = { startWhatsAppPurchase(AppUpdateService.PurchasePackage.VYDRA_PREMIUM) },
+                tag = "buy_credit_purchase_premium_button",
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        // Package 2 — Auto Assemble
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(Fc.Layer1)
+                .border(1.dp, Fc.Hairline, RoundedCornerShape(20.dp))
+                .padding(20.dp)
+                .testTag("buy_credit_auto_assemble_card"),
+        ) {
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .background(Fc.Raised)
+                    .border(1.dp, Fc.Divider, CircleShape)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text("FOR VOICEOVER CREATORS", style = FcType.Badge, color = Fc.Title)
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("Auto Assemble", style = FcType.Header, color = Fc.Title)
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "₦3,000",
+                    style = FcType.PanelTitle.copy(fontFamily = Inter, fontSize = 30.sp, fontWeight = FontWeight.Bold),
+                    color = Fc.Title,
+                    modifier = Modifier.testTag("buy_credit_auto_assemble_price"),
+                )
+                Text(
+                    text = "/ month",
+                    style = FcType.BodySmall,
+                    color = Fc.Secondary,
+                    modifier = Modifier.padding(bottom = 5.dp),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Already have your voiceover? Turn it into a finished video faster.",
+                style = FcType.BodySmall,
+                color = Fc.Body,
+            )
+
+            Spacer(Modifier.height(14.dp))
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Fc.Raised)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Package includes:", style = FcType.Label, color = Fc.Secondary)
+                SplitCreditRow(
+                    title = "150,000 Auto Assemble Credits",
+                    subtitle = "Used for Auto Assemble voiceover timing/caption generation",
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .background(Fc.Layer1)
+                            .border(1.dp, Fc.Hairline, CircleShape)
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("No TTS Credits", style = FcType.Badge, color = Fc.Secondary)
                     }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "Focused for creators who bring their own voiceover",
+                        style = FcType.Caption,
+                        color = Fc.Detail,
+                    )
                 }
-            },
-            tag = "buy_credit_purchase_button",
+            }
+
+            Spacer(Modifier.height(14.dp))
+            val autoFeatures = listOf(
+                "Auto Assemble",
+                "Caption/timestamp generation that powers Auto Assemble",
+                "Premium Auto Assemble features",
+                "30 days of credit validity",
+            )
+            autoFeatures.forEachIndexed { index, item ->
+                if (index > 0) Spacer(Modifier.height(10.dp))
+                PackageChecklistRow(item)
+            }
+
+            Spacer(Modifier.height(18.dp))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(CircleShape)
+                    .background(Fc.Raised)
+                    .border(1.5.dp, Fc.Accent, CircleShape)
+                    .clickable(role = Role.Button) {
+                        startWhatsAppPurchase(AppUpdateService.PurchasePackage.AUTO_ASSEMBLE)
+                    }
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .testTag("buy_credit_purchase_auto_assemble_button"),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Purchase Auto Assemble — ₦3,000",
+                    style = FcType.Button,
+                    color = Fc.AccentLight,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        // Package Comparison
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(Fc.Layer1)
+                .border(1.dp, Fc.Hairline, RoundedCornerShape(20.dp))
+                .padding(18.dp)
+                .testTag("buy_credit_comparison_card"),
+        ) {
+            Text("Package comparison", style = FcType.Header, color = Fc.Title)
+            Spacer(Modifier.height(12.dp))
+            ComparisonTableRow("Feature", "Vydra Premium", "Auto Assemble", isHeader = true)
+            ComparisonDivider()
+            ComparisonTableRow("Price", "₦5,000/month", "₦3,000/month")
+            ComparisonDivider()
+            ComparisonTableRow("TTS Credits", "350,000", "—")
+            ComparisonDivider()
+            ComparisonTableRow("Auto Assemble Credits", "150,000", "150,000")
+            ComparisonDivider()
+            ComparisonTableRow("Auto Assemble", "✓", "✓")
+            ComparisonDivider()
+            ComparisonTableRow("Premium features", "✓", "✓")
+            ComparisonDivider()
+            ComparisonTableRow("Validity", "30 days", "30 days")
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "Credits valid for 30 days. After confirming payment via WhatsApp, your package credits are applied to your Vydra account.",
+            style = FcType.Caption,
+            color = Fc.Detail,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun SplitCreditRow(title: String, subtitle: String) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(title, style = FcType.Label, color = Fc.Title)
+        Spacer(Modifier.height(2.dp))
+        Text(subtitle, style = FcType.Caption, color = Fc.Detail)
+    }
+}
+
+@Composable
+private fun PackageChecklistRow(text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(Fc.Accent.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            GlyphIcon(LucideIcons.Check.glyph(), Fc.AccentLight, size = 13.dp)
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(text, style = FcType.BodySmall, color = Fc.Body)
+    }
+}
+
+@Composable
+private fun ComparisonDivider() {
+    Box(Modifier.fillMaxWidth().height(1.dp).background(Fc.Hairline))
+}
+
+@Composable
+private fun ComparisonTableRow(
+    label: String,
+    premium: String,
+    autoAssemble: String,
+    isHeader: Boolean = false,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = if (isHeader) FcType.Caption else FcType.BodySmall,
+            color = if (isHeader) Fc.Detail else Fc.Secondary,
+            modifier = Modifier.weight(1.25f),
+        )
+        Text(
+            text = premium,
+            style = if (isHeader) FcType.Caption else FcType.BodySmall,
+            color = if (isHeader) Fc.AccentLight else Fc.Title,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = autoAssemble,
+            style = if (isHeader) FcType.Caption else FcType.BodySmall,
+            color = if (isHeader) Fc.Title else Fc.Body,
+            modifier = Modifier.weight(1f),
         )
     }
 }

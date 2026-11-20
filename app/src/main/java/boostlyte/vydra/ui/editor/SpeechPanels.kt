@@ -26,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -79,17 +80,19 @@ private val LANGUAGES = listOf(
 
 private fun prefs(ctx: Context) = ctx.getSharedPreferences("speech", Context.MODE_PRIVATE)
 
-/** Captions: generated online from the timeline voiceover via WhisperX, then styled. */
+/** Captions: generated online from the timeline voiceover using Auto Assemble credits, then styled. */
 @Composable
 fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
     var language by remember { mutableStateOf(prefs(ctx).getString("language", "auto") ?: "auto") }
     val running = ed.captionProgress
     val has = ed.timeline?.captions?.isNotEmpty() == true
+    val autoCredits = ed.autoAssembleCreditsRemaining
     var look by remember { mutableStateOf<CaptionLook?>(null) }
     LaunchedEffect(ed.timeline?.revision, has) { look = if (has) ed.captionLook() else null }
     fun go() {
         prefs(ctx).edit().putString("language", language).apply()
+        ed.clearCaptionError()
         ed.makeCaptions(language)
     }
     ToolPanel(
@@ -99,17 +102,62 @@ fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = 
         val pad = Modifier.padding(horizontal = FcSize.PanelPadding)
         Column(Modifier.fillMaxWidth()) {
             if (running != null) {
-                Column(pad) { ProgressBlock(running.stage, running.progress.toFloat(), "Stop", tag = "captions_stop_button") { ed.cancelCaptions() } }
+                Column(pad) { ProgressBlock("Stop", tag = "captions_stop_button") { ed.cancelCaptions() } }
             } else {
                 Text("Spoken language", style = FcType.Label, color = Fc.Secondary, modifier = pad)
                 Spacer(Modifier.height(8.dp))
                 ChipRow {
-                    for ((id, name) in LANGUAGES) SelectChip(name, language == id, { language = id }, tag = "captions_language_$id")
+                    for ((id, name) in LANGUAGES) SelectChip(name, language == id, {
+                        language = id
+                        ed.clearCaptionError()
+                    }, tag = "captions_language_$id")
                 }
                 Spacer(Modifier.height(16.dp))
                 PrimaryButton(if (has) "Make captions again" else "Make captions", { go() }, modifier = pad, tag = "captions_make_button")
                 Spacer(Modifier.height(8.dp))
-                Text("Generated online with word-level timestamps at no credit cost.", style = FcType.BodySmall, color = Fc.Detail, modifier = pad)
+                if (ed.isSignedIn && autoCredits != null) {
+                    Text(
+                        "Auto Assemble credits: ${SupabaseService.formatCredits(autoCredits)}",
+                        style = FcType.Caption,
+                        color = Fc.Secondary,
+                        modifier = pad.testTag("captions_auto_assemble_credits"),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                } else if (!ed.isSignedIn) {
+                    Text(
+                        "Sign in from Settings to generate captions.",
+                        style = FcType.Caption,
+                        color = Fc.Detail,
+                        modifier = pad,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                Text(
+                    "Uses Auto Assemble credits (5 per started minute, minimum 10). Saved timing is reused without charging again.",
+                    style = FcType.BodySmall,
+                    color = Fc.Detail,
+                    modifier = pad,
+                )
+                ed.captionError?.let { err ->
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        err,
+                        style = FcType.BodySmall,
+                        color = Fc.Negative,
+                        modifier = pad.testTag("captions_status_message"),
+                    )
+                    if (ed.captionNeedsBuyCredit) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(pad.fillMaxWidth()) {
+                            DialogButton(
+                                text = "Buy credit",
+                                onClick = { ed.openBuyCredit() },
+                                filled = true,
+                                tag = "captions_buy_credit_button",
+                            )
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -160,18 +208,20 @@ private fun ChipRow(content: @Composable androidx.compose.foundation.layout.RowS
 }
 
 @Composable
-private fun ProgressBlock(stage: String, fraction: Float, button: String, tag: String, onClick: () -> Unit) {
-    Text(stage, style = FcType.Label, color = Fc.Body)
-    Spacer(Modifier.height(12.dp))
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f).height(6.dp).clip(CircleShape).background(Fc.SliderOff)) {
-            Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(6.dp).clip(CircleShape).background(Fc.Accent))
-        }
+private fun ProgressBlock(button: String, tag: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(
+            color = Fc.Accent,
+            strokeWidth = 2.5.dp,
+            modifier = Modifier.size(22.dp),
+        )
         Spacer(Modifier.width(12.dp))
-        Text("${(fraction * 100).roundToInt()}%", style = FcType.Value, color = Fc.Secondary)
-    }
-    Spacer(Modifier.height(16.dp))
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Text(
+            "Generating",
+            style = FcType.Label,
+            color = Fc.Body,
+            modifier = Modifier.weight(1f).testTag("captions_generating_label"),
+        )
         Box(Modifier.testTag(tag)) { DialogButton(button, onClick, filled = false) }
     }
 }
@@ -458,6 +508,7 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
     var playingPreview by remember { mutableStateOf(false) }
     var generatingTts by remember { mutableStateOf(false) }
     var ttsError by remember { mutableStateOf<String?>(null) }
+    var insufficientTtsFromServer by remember { mutableStateOf(false) }
 
     val player = remember { VoicePreviewPlayer() }
     DisposableEffect(Unit) { onDispose { player.stop() } }
@@ -492,8 +543,8 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
 
     val selectedVoice = catalogVoices.firstOrNull { it.id == voice }
     val charCount = text.trim().length
-    val credits = ed.creditsRemaining
-    val insufficientCredits = credits != null && charCount > credits
+    val ttsCredits = ed.ttsCreditsRemaining
+    val insufficientCredits = ttsCredits != null && charCount > ttsCredits
 
     fun settings() = SpeechSettings(text.trim(), selectedVoice?.id ?: voice, pace, pitch)
 
@@ -506,6 +557,7 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
                     if (it.length <= 50_000) {
                         text = it
                         ttsError = null
+                        insufficientTtsFromServer = false
                     }
                 },
                 textStyle = TextStyle(fontFamily = Inter, fontSize = 17.sp, color = Fc.Title),
@@ -536,15 +588,25 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
                     modifier = Modifier.testTag("speech_character_count"),
                 )
                 Text(
-                    "Cost: ${SupabaseService.formatCredits(charCount.toLong())} ${if (charCount == 1) "credit" else "credits"}",
+                    "TTS cost: ${SupabaseService.formatCredits(charCount.toLong())} ${if (charCount == 1) "credit" else "credits"}",
                     style = FcType.Caption,
                     color = if (insufficientCredits) Fc.Negative else Fc.Secondary,
                     modifier = Modifier.testTag("speech_credit_cost"),
                 )
             }
+            if (ed.isSignedIn && ttsCredits != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "TTS credits remaining: ${SupabaseService.formatCredits(ttsCredits)}",
+                    style = FcType.Caption,
+                    color = if (insufficientCredits) Fc.Negative else Fc.Detail,
+                    modifier = pad.testTag("speech_tts_balance"),
+                )
+            }
+            val showBuyCredit = insufficientCredits || insufficientTtsFromServer
             val notice = when {
                 ttsError != null -> ttsError to true
-                insufficientCredits -> "Insufficient credits (balance: ${SupabaseService.formatCredits(credits!!)})." to true
+                insufficientCredits -> "Not enough TTS credits (balance: ${SupabaseService.formatCredits(ttsCredits!!)})." to true
                 !ed.isSignedIn -> "Sign in from Settings to generate speech." to false
                 else -> null
             }
@@ -556,6 +618,17 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
                     color = if (notice.second) Fc.Negative else Fc.Detail,
                     modifier = pad.testTag("speech_status_message"),
                 )
+            }
+            if (showBuyCredit) {
+                Spacer(Modifier.height(8.dp))
+                Row(pad.fillMaxWidth()) {
+                    DialogButton(
+                        text = "Buy credit",
+                        onClick = { ed.openBuyCredit() },
+                        filled = true,
+                        tag = "speech_buy_credit_button",
+                    )
+                }
             }
             Spacer(Modifier.height(14.dp))
             Text("Voice", style = FcType.Label, color = Fc.Secondary, modifier = pad)
@@ -693,6 +766,7 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
                     player.stop()
                     playingPreview = false
                     ttsError = null
+                    insufficientTtsFromServer = false
                     generatingTts = true
                     scope.launch {
                         when (val outcome = ed.generateAndAddSpeech(panel.clip, settings())) {
@@ -702,6 +776,7 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
                             }
                             is TtsOutcome.InsufficientCredits -> {
                                 generatingTts = false
+                                insufficientTtsFromServer = true
                                 ttsError = outcome.message
                             }
                             is TtsOutcome.Error -> {

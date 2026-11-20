@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -47,6 +48,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import boostlyte.vydra.R
 import boostlyte.vydra.cloud.AppUpdateService
 import boostlyte.vydra.cloud.SupabaseService
@@ -140,7 +144,17 @@ fun SettingsScreen(vm: AppViewModel) {
             runCatching { speechModels().map { it to bytesOnDisk(it) }.filter { it.second > 0 } }.getOrDefault(emptyList())
         }
     }
+    val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(Unit) { vm.refreshAccountProfile(silent = true) }
+    DisposableEffect(lifecycleOwner, vm.accountState.profile?.userId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && vm.accountState.profile != null) {
+                vm.refreshAccountProfile(silent = true)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     Page("Settings", { vm.back() }, "screen_settings") {
         UserProfileSection(vm)
         Spacer(Modifier.height(24.dp))
@@ -212,7 +226,8 @@ private fun UserProfileSection(vm: AppViewModel) {
     if (profile != null) {
         ProfileCard(
             profile = profile,
-            creditsRemaining = account.creditsRemaining,
+            ttsCreditsRemaining = account.ttsCreditsRemaining,
+            autoAssembleCreditsRemaining = account.autoAssembleCreditsRemaining,
             projectCount = vm.projectList.size,
             busy = account.busy,
             statusMessage = account.statusMessage,
@@ -248,7 +263,8 @@ private fun UserProfileSection(vm: AppViewModel) {
 @Composable
 private fun ProfileCard(
     profile: UserProfile,
-    creditsRemaining: Long?,
+    ttsCreditsRemaining: Long?,
+    autoAssembleCreditsRemaining: Long?,
     projectCount: Int,
     busy: Boolean,
     statusMessage: String?,
@@ -343,33 +359,49 @@ private fun ProfileCard(
             HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
             ProfileDetailRow("Email", profile.email)
             HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
-            if (creditsRemaining == 0L) {
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Credits", style = FcType.Caption, color = Fc.Detail)
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            "0",
-                            style = FcType.BodySmall,
-                            color = Fc.Title,
-                            modifier = Modifier.testTag("profile_credits_value"),
-                        )
-                    }
-                    DialogButton(
-                        text = "Buy credit",
-                        onClick = onBuyCredit,
-                        filled = true,
-                        tag = "profile_buy_credit_button",
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("TTS Credits", style = FcType.Caption, color = Fc.Detail)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        ttsCreditsRemaining?.let { SupabaseService.formatCredits(it) } ?: if (busy) "Loading…" else "—",
+                        style = FcType.BodySmall,
+                        color = Fc.Title,
+                        modifier = Modifier.testTag("profile_tts_credits_value"),
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "1 TTS credit = 1 character · Used for TTS generation",
+                        style = FcType.Caption,
+                        color = Fc.Detail,
                     )
                 }
-            } else {
-                ProfileDetailRow(
-                    label = "Credits",
-                    value = creditsRemaining?.let { SupabaseService.formatCredits(it) } ?: if (busy) "Loading…" else "—",
-                    tag = "profile_credits_value",
+                Spacer(Modifier.width(8.dp))
+                DialogButton(
+                    text = "Buy credit",
+                    onClick = onBuyCredit,
+                    filled = ttsCreditsRemaining == 0L || autoAssembleCreditsRemaining == 0L,
+                    tag = "profile_buy_credit_button",
+                )
+            }
+            HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
+            Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+                Text("Auto Assemble Credits", style = FcType.Caption, color = Fc.Detail)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    autoAssembleCreditsRemaining?.let { SupabaseService.formatCredits(it) } ?: if (busy) "Loading…" else "—",
+                    style = FcType.BodySmall,
+                    color = Fc.Title,
+                    modifier = Modifier.testTag("profile_auto_assemble_credits_value"),
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "Used for Auto Assemble voiceover timing and caption generation",
+                    style = FcType.Caption,
+                    color = Fc.Detail,
                 )
             }
             val joined = remember(profile.createdAt) { SupabaseService.formatIsoDate(profile.createdAt) }

@@ -108,15 +108,27 @@ class AppUpdateAndBillingTest {
     }
 
     @Test
-    fun buildWhatsAppPurchaseUrlsEncodesEmailAndDestinationProperly() {
-        val (appUrl, webUrl) = AppUpdateService.buildWhatsAppPurchaseUrls("creator@example.com")
-        assertTrue(appUrl.startsWith("whatsapp://send?phone=2348165913697&text="))
-        assertTrue(webUrl.startsWith("https://wa.me/2348165913697?text="))
-        assertTrue(!webUrl.substringAfter("text=").contains("+"))
+    fun buildWhatsAppPurchaseUrlsEncodesEmailAndPackageCodeProperly() {
+        val (premiumAppUrl, premiumWebUrl) = AppUpdateService.buildWhatsAppPurchaseUrls(
+            email = "creator@example.com",
+            pkg = AppUpdateService.PurchasePackage.VYDRA_PREMIUM,
+        )
+        assertTrue(premiumAppUrl.startsWith("whatsapp://send?phone=2348165913697&text="))
+        assertTrue(premiumWebUrl.startsWith("https://wa.me/2348165913697?text="))
+        assertTrue(!premiumWebUrl.substringAfter("text=").contains("+"))
 
-        val decoded = URLDecoder.decode(webUrl.substringAfter("text="), "UTF-8")
-        assertNotNull(decoded)
-        assertTrue(decoded.contains("Hello, I want to purchase Vydra Premium for ₦5,000."))
-        assertTrue(decoded.contains("My Vydra account email is: creator@example.com"))
+        val premiumDecoded = URLDecoder.decode(premiumWebUrl.substringAfter("text="), "UTF-8")
+        assertNotNull(premiumDecoded)
+        assertTrue(premiumDecoded.contains("VYDRA_PREMIUM_5000"))
+        assertTrue(premiumDecoded.contains("My Vydra account email is: creator@example.com"))
+
+        val (_, autoWebUrl) = AppUpdateService.buildWhatsAppPurchaseUrls(
+            email = "voice@example.com",
+            pkg = AppUpdateService.PurchasePackage.AUTO_ASSEMBLE,
+        )
+        val autoDecoded = URLDecoder.decode(autoWebUrl.substringAfter("text="), "UTF-8")
+        assertNotNull(autoDecoded)
+        assertTrue(autoDecoded.contains("VYDRA_AUTO_ASSEMBLE_3000"))
+        assertTrue(autoDecoded.contains("My Vydra account email is: voice@example.com"))
     }
 }

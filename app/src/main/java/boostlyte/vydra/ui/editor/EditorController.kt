@@ -88,8 +88,11 @@ interface EditorHost {
     fun requestMicrophone(onGranted: () -> Unit)
     val supabaseService: SupabaseService
     val accountProfile: UserProfile?
-    val creditsRemaining: Long?
-    fun onCreditsUpdated(credits: Long?)
+    val ttsCreditsRemaining: Long?
+    val autoAssembleCreditsRemaining: Long?
+    fun onTtsCreditsUpdated(ttsCredits: Long?)
+    fun onAutoAssembleCreditsUpdated(autoAssembleCredits: Long?)
+    fun openBuyCredit()
 }
 
 sealed interface TtsOutcome {
@@ -746,8 +749,11 @@ class EditorController(
 
     // ---- speech ----
 
-    val creditsRemaining: Long? get() = host.creditsRemaining
+    val ttsCreditsRemaining: Long? get() = host.ttsCreditsRemaining
+    val autoAssembleCreditsRemaining: Long? get() = host.autoAssembleCreditsRemaining
     val isSignedIn: Boolean get() = host.accountProfile != null
+
+    fun openBuyCredit() = host.openBuyCredit()
 
     fun showMessage(message: String) = host.tell(message)
 
@@ -763,7 +769,7 @@ class EditorController(
     suspend fun speechSettings(clip: ULong): SpeechSettings? =
         runCatching { engine.command { speechSettings(clip) } }.getOrNull()
 
-    /** Generate online TTS via Supabase and add (or replace) the speech clip on the timeline. */
+    /** Generate online TTS via backend and add (or replace) the speech clip on the timeline. */
     suspend fun generateAndAddSpeech(clip: ULong?, st: SpeechSettings): TtsOutcome {
         stop()
         val dir = project.mediaDir.apply { mkdirs() }
@@ -775,7 +781,7 @@ class EditorController(
                         else editSpeechFile(clip, res.file.absolutePath, st)
                     }
                     refresh()
-                    host.onCreditsUpdated(res.creditsRemaining)
+                    host.onTtsCreditsUpdated(res.ttsCreditsRemaining)
                     TtsOutcome.Success
                 } catch (e: Exception) {
                     res.file.delete()
@@ -786,7 +792,7 @@ class EditorController(
             }
             is TtsGenerateResult.InsufficientCredits -> {
                 host.tell(res.message)
-                host.onCreditsUpdated(null)
+                host.onTtsCreditsUpdated(null)
                 TtsOutcome.InsufficientCredits(res.message)
             }
             is TtsGenerateResult.AuthRequired -> {
@@ -805,9 +811,18 @@ class EditorController(
     /** Captions being made: how far along (null when nothing is running). */
     var captionProgress by mutableStateOf<CaptionStatus?>(null)
         private set
+    var captionError by mutableStateOf<String?>(null)
+        private set
+    var captionNeedsBuyCredit by mutableStateOf(false)
+        private set
     private var captionOnlineJob: Job? = null
     @Volatile
     private var captionCancelled = false
+
+    fun clearCaptionError() {
+        captionError = null
+        captionNeedsBuyCredit = false
+    }
 
     val hasGeneratedCaptions: Boolean
         get() {
@@ -816,14 +831,16 @@ class EditorController(
         }
 
     /**
-     * Generates free online WhisperX captions via Supabase `transcribe-whisper`.
-     * Never deducts transcription credits and never returns fake/mock captions on failure.
+     * Generates online captions with word-level timestamps using Auto Assemble credits.
+     * Backend handles credit calculation, reuse, and error refunds authoritatively.
      */
     fun makeCaptions(language: String) {
         if (captionProgress != null) return
         stop()
         captionCancelled = false
-        captionProgress = CaptionStatus(0.08, "Preparing voiceover audio…", false, null, 0u)
+        captionError = null
+        captionNeedsBuyCredit = false
+        captionProgress = CaptionStatus(0.08, "Generating", false, null, 0u)
         captionOnlineJob = scope.launch {
             val baseCache = SpeechRuntime.appContext?.cacheDir ?: project.dir
             val tmpWav = File(baseCache, "captions_upload_${project.id}_${System.currentTimeMillis()}.wav")
@@ -838,10 +855,10 @@ class EditorController(
                         language = language,
                         mimeHint = prepared.mimeHint,
                         isCancelled = { captionCancelled },
-                        onStage = { frac, stage ->
+                        onStage = { frac, _ ->
                             scope.launch(androidx.compose.ui.platform.AndroidUiDispatcher.Main) {
                                 if (captionProgress != null && !captionCancelled) {
-                                    captionProgress = CaptionStatus(frac.coerceIn(0.05, 0.95), stage, false, null, 0u)
+                                    captionProgress = CaptionStatus(frac.coerceIn(0.05, 0.95), "Generating", false, null, 0u)
                                 }
                             }
                         },
@@ -859,7 +876,7 @@ class EditorController(
                     res.canFallbackToWav &&
                     !initialPrepared.shouldDeleteUploadFile
                 ) {
-                    captionProgress = CaptionStatus(0.20, "Converting audio to WAV & retrying…", false, null, 0u)
+                    captionProgress = CaptionStatus(0.20, "Generating", false, null, 0u)
                     val wavPrepared = engine.command {
                         prepareTimelineAudioForCaptions(project.id, tmpWav.absolutePath, forceWav = true)
                     }
@@ -871,21 +888,43 @@ class EditorController(
                 when (res) {
                     is CaptionsGenerateResult.Success -> {
                         if (captionCancelled || !isActive) return@launch
-                        captionProgress = CaptionStatus(0.95, "Saving captions…", false, null, 0u)
+                        captionProgress = CaptionStatus(0.95, "Generating", false, null, 0u)
                         val count = engine.command { applyOnlineCaptions(res.transcript) }
+                        host.onAutoAssembleCreditsUpdated(res.autoAssembleCreditsRemaining)
                         if (count == 0) {
+                            captionError = "No spoken words with timestamps were returned."
                             host.tell("No spoken words with timestamps were returned.")
                         }
                     }
+                    is CaptionsGenerateResult.InsufficientCredits -> {
+                        if (!captionCancelled) {
+                            captionError = res.message
+                            captionNeedsBuyCredit = true
+                            host.onAutoAssembleCreditsUpdated(null)
+                            host.tell(res.message)
+                        }
+                    }
                     is CaptionsGenerateResult.AuthRequired -> {
-                        if (!captionCancelled) host.tell(res.message)
+                        if (!captionCancelled) {
+                            captionError = res.message
+                            captionNeedsBuyCredit = false
+                            host.tell(res.message)
+                        }
                     }
                     is CaptionsGenerateResult.Error -> {
-                        if (!captionCancelled && res.message != "cancelled") host.tell(res.message)
+                        if (!captionCancelled && res.message != "cancelled") {
+                            captionError = res.message
+                            captionNeedsBuyCredit = false
+                            host.tell(res.message)
+                        }
                     }
                 }
             } catch (e: Exception) {
-                if (!captionCancelled) host.tell(e.userMessage)
+                if (!captionCancelled) {
+                    captionError = e.userMessage
+                    captionNeedsBuyCredit = false
+                    host.tell(e.userMessage)
+                }
             } finally {
                 if (shouldDeleteTmp) {
                     withContext(Dispatchers.IO) { runCatching { tmpWav.delete() } }

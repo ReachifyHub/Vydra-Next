@@ -411,16 +411,31 @@ object AppUpdateService {
         return trimmed
     }
 
-    fun buildPurchaseWhatsAppMessage(email: String): String {
+    enum class PurchasePackage(
+        val code: String,
+        val displayName: String,
+        val priceLabel: String,
+    ) {
+        VYDRA_PREMIUM("VYDRA_PREMIUM_5000", "Vydra Premium", "₦5,000/month"),
+        AUTO_ASSEMBLE("VYDRA_AUTO_ASSEMBLE_3000", "Auto Assemble", "₦3,000/month"),
+    }
+
+    fun buildPurchaseWhatsAppMessage(
+        email: String,
+        pkg: PurchasePackage = PurchasePackage.VYDRA_PREMIUM,
+    ): String {
         val cleanEmail = email.trim()
-        return "Hello, I want to purchase Vydra Premium for ₦5,000.\n\nMy Vydra account email is: $cleanEmail"
+        return "Hello, I want to purchase ${pkg.displayName} (${pkg.priceLabel}).\nPackage code: ${pkg.code}\n\nMy Vydra account email is: $cleanEmail"
     }
 
     /**
      * Returns (appDeepLinkUriString, webFallbackUriString) for WhatsApp chat with prefilled message.
      */
-    fun buildWhatsAppPurchaseUrls(email: String): Pair<String, String> {
-        val message = buildPurchaseWhatsAppMessage(email)
+    fun buildWhatsAppPurchaseUrls(
+        email: String,
+        pkg: PurchasePackage = PurchasePackage.VYDRA_PREMIUM,
+    ): Pair<String, String> {
+        val message = buildPurchaseWhatsAppMessage(email, pkg)
         val encoded = URLEncoder.encode(message, "UTF-8").replace("+", "%20")
         val appUri = "whatsapp://send?phone=$PURCHASE_WHATSAPP_PHONE&text=$encoded"
         val webUri = "https://wa.me/$PURCHASE_WHATSAPP_PHONE?text=$encoded"

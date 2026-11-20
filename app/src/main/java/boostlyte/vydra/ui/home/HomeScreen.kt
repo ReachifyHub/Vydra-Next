@@ -39,12 +39,16 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,10 +86,20 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(vm: AppViewModel) {
+    val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(vm.accountState.profile?.userId) {
         if (vm.accountState.profile != null) {
             vm.refreshAccountProfile(silent = true)
         }
+    }
+    DisposableEffect(lifecycleOwner, vm.accountState.profile?.userId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && vm.accountState.profile != null) {
+                vm.refreshAccountProfile(silent = true)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     Box(Modifier.fillMaxSize().background(Fc.Black).windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.navigationBars).only(WindowInsetsSides.Horizontal)).testTag("screen_home")) {
         Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState())) {
@@ -159,24 +173,21 @@ fun HomeScreen(vm: AppViewModel) {
 private fun HomeTopBar(vm: AppViewModel) {
     val account = vm.accountState
     val profile = account.profile
-    val credits = account.creditsRemaining
+    val ttsCredits = account.ttsCreditsRemaining
+    val autoCredits = account.autoAssembleCreditsRemaining
     Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp).testTag("home_screen_top_bar"), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             Image(painterResource(R.drawable.ic_launcher_tile), contentDescription = "Vydra", modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)))
         }
         Spacer(Modifier.weight(1f))
         if (profile != null) {
-            val formattedCredits = credits?.let { SupabaseService.formatCredits(it) }
-            val creditsLabel = when {
-                formattedCredits != null -> "$formattedCredits credits"
-                account.busy -> "Loading credits…"
-                else -> "— credits"
-            }
-            val creditsDescription = when {
-                formattedCredits != null -> "$formattedCredits credits remaining. Open settings."
-                account.busy -> "Loading remaining credits. Open settings."
-                else -> "Remaining credits unavailable. Open settings."
-            }
+            val ttsFormatted = ttsCredits?.let { SupabaseService.formatCredits(it) }
+            val autoFormatted = autoCredits?.let { SupabaseService.formatCredits(it) }
+            val placeholder = if (account.busy) "…" else "—"
+            val ttsLabel = ttsFormatted ?: placeholder
+            val autoLabel = autoFormatted ?: placeholder
+            val creditsLabel = "TTS $ttsLabel · Auto $autoLabel"
+            val creditsDescription = "TTS credits: ${ttsFormatted ?: "unavailable"}. Auto Assemble credits: ${autoFormatted ?: "unavailable"}. Open settings."
             Box(
                 Modifier
                     .height(48.dp)
@@ -205,7 +216,7 @@ private fun HomeTopBar(vm: AppViewModel) {
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 180.dp),
+                        modifier = Modifier.widthIn(max = 230.dp),
                     )
                 }
             }
