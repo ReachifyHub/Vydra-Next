@@ -183,7 +183,7 @@ fun BuyCreditScreen(vm: AppViewModel) {
             GlyphIcon(LucideIcons.WandSparkles.glyph(), Fc.AccentLight, size = 16.dp)
             Spacer(Modifier.width(10.dp))
             Text(
-                "Monthly packages · Credits valid for 30 days",
+                "Monthly packages · Credits expire 30 days after purchase",
                 style = FcType.BodySmall,
                 color = Fc.Body,
                 modifier = Modifier.testTag("buy_credit_validity_banner"),
@@ -218,7 +218,7 @@ fun BuyCreditScreen(vm: AppViewModel) {
                     .background(Fc.Accent.copy(alpha = 0.16f))
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
-                Text("BEST VALUE", style = FcType.Badge, color = Fc.AccentLight)
+                Text("Best Value", style = FcType.Badge, color = Fc.AccentLight)
             }
             Spacer(Modifier.height(10.dp))
             Text("Vydra Premium", style = FcType.Header, color = Fc.Title)
@@ -259,14 +259,14 @@ fun BuyCreditScreen(vm: AppViewModel) {
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Package includes:", style = FcType.Label, color = Fc.Secondary)
+                Text("Includes:", style = FcType.Label, color = Fc.Secondary)
                 SplitCreditRow(
-                    title = "350,000 TTS Credits",
+                    title = "450,000 TTS Credits",
                     subtitle = "1 credit = 1 TTS character",
                 )
                 SplitCreditRow(
-                    title = "150,000 Auto Assemble Credits",
-                    subtitle = "Used for Auto Assemble voiceover timing/caption generation",
+                    title = "50,000 Auto Assemble Credits",
+                    subtitle = "Up to 8h 20m of audio · Used when Vydra generates the voiceover timing needed to build your video automatically",
                 )
             }
 
@@ -274,7 +274,7 @@ fun BuyCreditScreen(vm: AppViewModel) {
             val premiumFeatures = listOf(
                 "Auto Assemble",
                 "Premium features",
-                "30 days of credit validity",
+                "Credits expire 30 days after purchase",
             )
             premiumFeatures.forEachIndexed { index, item ->
                 if (index > 0) Spacer(Modifier.height(10.dp))
@@ -308,7 +308,7 @@ fun BuyCreditScreen(vm: AppViewModel) {
                     .border(1.dp, Fc.Divider, CircleShape)
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
-                Text("FOR VOICEOVER CREATORS", style = FcType.Badge, color = Fc.Title)
+                Text("For Voiceover Creators", style = FcType.Badge, color = Fc.Title)
             }
             Spacer(Modifier.height(10.dp))
             Text("Auto Assemble", style = FcType.Header, color = Fc.Title)
@@ -343,10 +343,10 @@ fun BuyCreditScreen(vm: AppViewModel) {
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Package includes:", style = FcType.Label, color = Fc.Secondary)
+                Text("Includes:", style = FcType.Label, color = Fc.Secondary)
                 SplitCreditRow(
-                    title = "150,000 Auto Assemble Credits",
-                    subtitle = "Used for Auto Assemble voiceover timing/caption generation",
+                    title = "50,000 Auto Assemble Credits",
+                    subtitle = "Up to 8h 20m of audio · Used when Vydra generates the voiceover timing needed to build your video automatically",
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
@@ -360,7 +360,7 @@ fun BuyCreditScreen(vm: AppViewModel) {
                     }
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        "Focused for creators who bring their own voiceover",
+                        "This package does not include TTS Credits",
                         style = FcType.Caption,
                         color = Fc.Detail,
                     )
@@ -370,9 +370,9 @@ fun BuyCreditScreen(vm: AppViewModel) {
             Spacer(Modifier.height(14.dp))
             val autoFeatures = listOf(
                 "Auto Assemble",
-                "Caption/timestamp generation that powers Auto Assemble",
+                "Voiceover timing/caption generation required by Auto Assemble",
                 "Premium Auto Assemble features",
-                "30 days of credit validity",
+                "Credits expire 30 days after purchase",
             )
             autoFeatures.forEachIndexed { index, item ->
                 if (index > 0) Spacer(Modifier.height(10.dp))
@@ -421,9 +421,11 @@ fun BuyCreditScreen(vm: AppViewModel) {
             ComparisonDivider()
             ComparisonTableRow("Price", "₦5,000/month", "₦3,000/month")
             ComparisonDivider()
-            ComparisonTableRow("TTS Credits", "350,000", "—")
+            ComparisonTableRow("TTS Credits", "450,000", "—")
             ComparisonDivider()
-            ComparisonTableRow("Auto Assemble Credits", "150,000", "150,000")
+            ComparisonTableRow("Auto Assemble Credits", "50,000", "50,000")
+            ComparisonDivider()
+            ComparisonTableRow("Audio allowance", "Up to 8h 20m", "Up to 8h 20m")
             ComparisonDivider()
             ComparisonTableRow("Auto Assemble", "✓", "✓")
             ComparisonDivider()
@@ -434,7 +436,7 @@ fun BuyCreditScreen(vm: AppViewModel) {
 
         Spacer(Modifier.height(12.dp))
         Text(
-            "Credits valid for 30 days. After confirming payment via WhatsApp, your package credits are applied to your Vydra account.",
+            "Credits expire 30 days after purchase and do not carry over. After confirming payment via WhatsApp, your package credits are applied to your Vydra account.",
             style = FcType.Caption,
             color = Fc.Detail,
             modifier = Modifier.padding(horizontal = 4.dp),

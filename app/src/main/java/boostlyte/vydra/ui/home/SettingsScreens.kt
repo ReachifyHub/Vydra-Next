@@ -399,7 +399,7 @@ private fun ProfileCard(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    "Used for Auto Assemble voiceover timing and caption generation",
+                    "Used when Vydra generates the voiceover timing needed to build your video automatically",
                     style = FcType.Caption,
                     color = Fc.Detail,
                 )

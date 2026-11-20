@@ -101,11 +101,11 @@ class SupabaseConfigAndJsonTest {
     @Test
     fun creditsParsingAndFormattingWork() {
         val split = SupabaseService.parseCreditBalancesJson(
-            """[{"tts_credits_remaining":350000,"auto_assemble_credits_remaining":150000}]""",
+            """[{"tts_credits_remaining":450000,"auto_assemble_credits_remaining":50000}]""",
         )
         assertNotNull(split)
-        assertEquals(350_000L, split!!.ttsCreditsRemaining)
-        assertEquals(150_000L, split.autoAssembleCreditsRemaining)
+        assertEquals(450_000L, split!!.ttsCreditsRemaining)
+        assertEquals(50_000L, split.autoAssembleCreditsRemaining)
 
         val zeroed = SupabaseService.parseCreditBalancesJson(
             """[{"tts_credits_remaining":0,"auto_assemble_credits_remaining":0}]""",
@@ -120,12 +120,12 @@ class SupabaseConfigAndJsonTest {
             SupabaseService.parseCreditBalancesJson("""[{"transcription_credits_remaining":500000}]"""),
         )
         assertEquals(
-            149_990L,
-            SupabaseService.parseTranscribedAutoAssembleCredits("""{"auto_assemble_credits_remaining":149990}"""),
+            49_900L,
+            SupabaseService.parseTranscribedAutoAssembleCredits("""{"auto_assemble_credits_remaining":49900}"""),
         )
         assertEquals(null, SupabaseService.parseCreditBalancesJson("""[]"""))
-        assertEquals("350,000", SupabaseService.formatCredits(350_000L))
-        assertEquals("150,000", SupabaseService.formatCredits(150_000L))
+        assertEquals("450,000", SupabaseService.formatCredits(450_000L))
+        assertEquals("50,000", SupabaseService.formatCredits(50_000L))
     }
 
     @Test

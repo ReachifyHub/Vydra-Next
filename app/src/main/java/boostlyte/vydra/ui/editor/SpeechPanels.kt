@@ -117,7 +117,7 @@ fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = 
                 Spacer(Modifier.height(8.dp))
                 if (ed.isSignedIn && autoCredits != null) {
                     Text(
-                        "Auto Assemble credits: ${SupabaseService.formatCredits(autoCredits)}",
+                        "Auto Assemble Credits: ${SupabaseService.formatCredits(autoCredits)}",
                         style = FcType.Caption,
                         color = Fc.Secondary,
                         modifier = pad.testTag("captions_auto_assemble_credits"),
@@ -133,7 +133,7 @@ fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = 
                     Spacer(Modifier.height(4.dp))
                 }
                 Text(
-                    "Uses Auto Assemble credits (5 per started minute, minimum 10). Saved timing is reused without charging again.",
+                    "Uses 100 Auto Assemble Credits per started minute of audio when Vydra generates the voiceover timing needed to build your video automatically.",
                     style = FcType.BodySmall,
                     color = Fc.Detail,
                     modifier = pad,
