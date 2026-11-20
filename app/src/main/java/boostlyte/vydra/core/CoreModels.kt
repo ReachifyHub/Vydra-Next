@@ -14,6 +14,10 @@ fun trimMemory() {
     RenderCaches.trimAll()
 }
 
+fun trimMemoryLight() {
+    RenderCaches.trimForForegroundPressure()
+}
+
 fun frameSizeFor(num: UInt, den: UInt): List<UInt> {
     val n = maxOf(1u, num).toDouble()
     val d = maxOf(1u, den).toDouble()

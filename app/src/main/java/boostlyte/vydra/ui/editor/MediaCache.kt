@@ -38,6 +38,14 @@ class MediaCache(private val engine: Engine, private val scope: CoroutineScope) 
     /** Waveforms by "item:path", as peaks per [WAVE_RATE] of a second of media. */
     private val waves = ConcurrentHashMap<String, FloatArray>()
     private val wavePending = ConcurrentHashMap.newKeySet<String>()
+    private val waveFailures = ConcurrentHashMap<String, Int>()
+
+    init {
+        runCatching {
+            frames.resize(boostlyte.vydra.core.RenderCaches.mediaCacheLimitBytes())
+            retrievers.maxSize = if (boostlyte.vydra.core.RenderCaches.isLowRamDevice()) 2 else 5
+        }
+    }
 
     /** The newest renderer, for waveforms and media the phone can't decode. */
     @Volatile var renderer: Renderer? = null
@@ -112,10 +120,25 @@ class MediaCache(private val engine: Engine, private val scope: CoroutineScope) 
         val r = renderer ?: return null
         if (!wavePending.add(key)) return null
         scope.launch {
-            val buckets = ((mediaDuration.toDouble() / TPS) * WAVE_RATE).toLong().coerceIn(1, 200_000).toUInt()
-            val p = withContext(engine.thumbnails) { runCatching { r.peaks(item.toULong(), 0, mediaDuration, buckets) }.getOrNull() }
-            waves[key] = p?.toFloatArray() ?: FloatArray(0)
-            version++
+            try {
+                val buckets = ((mediaDuration.toDouble() / TPS) * WAVE_RATE).toLong().coerceIn(1, 200_000).toUInt()
+                val p = withContext(engine.thumbnails) {
+                    runCatching { r.peaksOrNull(item.toULong(), 0, mediaDuration, buckets) }.getOrNull()
+                }
+                if (p != null) {
+                    waves[key] = p.toFloatArray()
+                    waveFailures.remove(key)
+                } else {
+                    val failures = (waveFailures[key] ?: 0) + 1
+                    waveFailures[key] = failures
+                    if (failures >= MAX_WAVE_RETRIES) {
+                        waves[key] = FloatArray(0)
+                    }
+                }
+                version++
+            } finally {
+                wavePending.remove(key)
+            }
         }
         return null
     }
@@ -123,10 +146,13 @@ class MediaCache(private val engine: Engine, private val scope: CoroutineScope) 
     fun release() {
         retrievers.releaseAll()
         frames.evictAll()
+        wavePending.clear()
+        waveFailures.clear()
     }
 
     companion object {
         /** Waveform values per second of media. */
         const val WAVE_RATE = 60.0
+        private const val MAX_WAVE_RETRIES = 3
     }
 }

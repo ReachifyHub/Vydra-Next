@@ -26,6 +26,9 @@ internal object WavParser {
         val totalFrames: Long get() = dataSize / frameBytes.toLong().coerceAtLeast(1L)
         val durationSec: Double
             get() {
+                if ((audioFormat == 1 || audioFormat == 3) && channels > 0 && sampleRate > 0 && bitsPerSample >= 8) {
+                    return totalFrames.toDouble() / sampleRate.toDouble()
+                }
                 val br = max(1, byteRate)
                 return dataSize.toDouble() / br.toDouble()
             }

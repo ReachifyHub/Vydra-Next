@@ -213,4 +213,38 @@ class MediaFormatsAndWavParserTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun wavMetadataIgnoresMismatchedByteRateForDuration() {
+        val sampleRate = 48_000
+        val seconds = 4
+        val channels = 2
+        val bitsPerSample = 16
+        val blockAlign = channels * (bitsPerSample / 8)
+        val totalFrames = sampleRate * seconds
+        val pcmData = ByteArray(totalFrames * blockAlign)
+
+        // Intentionally double byteRate in the fmt header (common in broken muxers/recorders)
+        val doubledByteRate = sampleRate * blockAlign * 2
+        val fmtPayload = ByteArrayOutputStream().apply {
+            write(shortLE(1))
+            write(shortLE(channels))
+            write(intLE(sampleRate))
+            write(intLE(doubledByteRate))
+            write(shortLE(blockAlign))
+            write(shortLE(bitsPerSample))
+        }.toByteArray()
+
+        val wav = buildWav(listOf("fmt " to fmtPayload, "data" to pcmData))
+        val tmpDir = Files.createTempDirectory("vydra_wav_byterate_test").toFile()
+        try {
+            val f = java.io.File(tmpDir, "doubled_byterate.wav").apply { writeBytes(wav) }
+            val meta = WavParser.parseMetadata(f)
+            assertNotNull(meta)
+            assertEquals(totalFrames.toLong(), meta!!.totalFrames)
+            assertEquals(seconds.toDouble(), meta.durationSec, 1e-4)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

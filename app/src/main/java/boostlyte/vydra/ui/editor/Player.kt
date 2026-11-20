@@ -18,6 +18,7 @@ class Player {
     @Volatile private var running = false
     @Volatile private var firstBlockWritten = false
     @Volatile private var audioFailed = false
+    @Volatile private var fatalAudioError = false
     @Volatile private var clockAnchorMs = 0L
     @Volatile private var clockAnchorTick = 0L
     @Volatile private var lastHead = 0L
@@ -42,6 +43,7 @@ class Player {
         lastHead = 0L
         firstBlockWritten = false
         audioFailed = false
+        fatalAudioError = false
 
         var usePcm16 = false
         var t = buildTrack(rate, pcm16 = false)
@@ -81,6 +83,7 @@ class Player {
                     if (w < 0) {
                         clockAnchorTick = lastKnownTick
                         clockAnchorMs = SystemClock.elapsedRealtime()
+                        fatalAudioError = true
                         audioFailed = true
                         return@Thread
                     }
@@ -94,6 +97,7 @@ class Player {
                     lastHeadAdvanceMs = startNow
                     firstBlockWritten = true
                     if (!playOk) {
+                        fatalAudioError = true
                         audioFailed = true
                         break
                     }
@@ -104,6 +108,7 @@ class Player {
             if (!startedPlay && running) {
                 clockAnchorMs = SystemClock.elapsedRealtime()
                 firstBlockWritten = true
+                fatalAudioError = true
                 audioFailed = true
             }
         }, "vydra-audio").apply { priority = Thread.MAX_PRIORITY; start() }
@@ -114,7 +119,7 @@ class Player {
         val bytesPerFrame = if (pcm16) 4 else 8
         val min = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_STEREO, encoding)
         if (min <= 0) return null
-        val size = maxOf(min, sampleRate / 4 * bytesPerFrame)
+        val size = maxOf(min, sampleRate / 2 * bytesPerFrame)
         val built = runCatching {
             AudioTrack.Builder()
                 .setAudioAttributes(
@@ -157,12 +162,12 @@ class Player {
     fun position(): Long {
         val t = track
         val now = SystemClock.elapsedRealtime()
-        if (t == null || audioFailed) {
+        if (t == null || fatalAudioError) {
             val elapsedMs = (now - clockAnchorMs).coerceAtLeast(0L)
             return clockAnchorTick + elapsedMs * (TPS / 1000L)
         }
         if (!firstBlockWritten) {
-            if (now - clockAnchorMs > 800L) {
+            if (now - clockAnchorMs > 1_500L) {
                 clockAnchorTick = startTick
                 clockAnchorMs = now
                 audioFailed = true
@@ -173,11 +178,16 @@ class Player {
         if (head > lastHead) {
             lastHead = head
             lastHeadAdvanceMs = now
+            audioFailed = false
             val pos = startTick + head * (TPS / rate)
             lastKnownTick = pos
             return pos
         }
-        if (now - lastHeadAdvanceMs > 400L) {
+        if (audioFailed) {
+            val elapsedMs = (now - clockAnchorMs).coerceAtLeast(0L)
+            return clockAnchorTick + elapsedMs * (TPS / 1000L)
+        }
+        if (now - lastHeadAdvanceMs > 1_500L) {
             clockAnchorTick = lastKnownTick
             clockAnchorMs = now
             audioFailed = true

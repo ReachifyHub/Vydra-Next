@@ -256,11 +256,17 @@ class Renderer(
     }
 
     fun peaks(item: ULong, from: Long, to: Long, buckets: UInt): List<Float> {
-        val count = buckets.toInt().coerceIn(0, 4096)
+        val count = buckets.toInt().coerceIn(0, RenderCaches.maxPeakBuckets())
+        if (count == 0 || to <= from) return List(count) { 0f }
+        return peaksOrNull(item, from, to, count.toUInt()) ?: List(count) { 0f }
+    }
+
+    internal fun peaksOrNull(item: ULong, from: Long, to: Long, buckets: UInt): List<Float>? {
+        val count = buckets.toInt().coerceIn(0, RenderCaches.maxPeakBuckets())
         if (count == 0 || to <= from) return List(count) { 0f }
         val rec = snapshot.items[item.toLong()] ?: return List(count) { 0f }
         if (rec.path.isEmpty() || !rec.hasAudio) return List(count) { 0f }
-        return RenderCaches.computePeaks(rec.path, snapshot.sampleRate, from, to, count)
+        return RenderCaches.computePeaksOrNull(rec.path, snapshot.sampleRate, from, to, count)
     }
 
     private fun renderMainLane(

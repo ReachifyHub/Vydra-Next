@@ -785,7 +785,7 @@ private fun DrawScope.drawWave(ed: EditorController, c: ClipInfo, left: Float, r
     val gain = c.volume.coerceIn(0.0, 2.0)
     while (x <= x1) {
         val secs = ((x - left) / ed.pxPerSecond).toDouble() * c.speed + c.sourceIn.toDouble() / TPS
-        val i = (secs * MediaCache.WAVE_RATE).toInt().coerceIn(0, peaks.size - 1)
+        val i = TimelineMath.waveBucketIndex(secs, c.mediaDuration, peaks.size, MediaCache.WAVE_RATE)
         val v = sqrt((peaks[i] * gain).coerceIn(0.0, 1.0)).toFloat()
         val y = bottom - v * h * WAVE_SCALE
         path.lineTo(x, y)

@@ -3,9 +3,11 @@ package boostlyte.vydra
 import android.app.Application
 import android.content.ComponentCallbacks2
 import boostlyte.vydra.core.MobileSession
+import boostlyte.vydra.core.RenderCaches
 import boostlyte.vydra.core.SpeechRuntime
 import boostlyte.vydra.core.initLogging
 import boostlyte.vydra.core.trimMemory
+import boostlyte.vydra.core.trimMemoryLight
 import boostlyte.vydra.engine.Engine
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +26,7 @@ class VydraApplication : Application() {
             runCatching {
                 val data = File(filesDir, "engine").apply { mkdirs() }
                 SpeechRuntime.appContext = applicationContext
+                RenderCaches.configureForDevice(applicationContext)
                 initLogging()
                 val session = MobileSession()
                 session.start(data.absolutePath)
@@ -36,12 +39,19 @@ class VydraApplication : Application() {
     @Volatile
     private var engineLoaded = false
 
+    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            // the engine's caches refill as they are needed
-            if (engineLoaded) scope.launch { runCatching { trimMemory() } }
-            System.gc()
+        if (!engineLoaded) return
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                scope.launch { runCatching { trimMemory() } }
+            }
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+                scope.launch { runCatching { trimMemoryLight() } }
+            }
         }
     }
 }

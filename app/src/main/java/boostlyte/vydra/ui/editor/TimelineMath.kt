@@ -196,4 +196,26 @@ object TimelineMath {
         val s = "%.2f".format(speed).trimEnd('0').trimEnd('.')
         return "${s}x"
     }
+
+    /**
+     * Maps source time [secs] within an audio/video item of [mediaDurationTicks] onto the
+     * computed [peaksSize] waveform array. Proportional mapping against [mediaDurationTicks]
+     * keeps capped peak arrays aligned across the entire clip instead of exhausting mid-file.
+     */
+    fun waveBucketIndex(
+        secs: Double,
+        mediaDurationTicks: Long,
+        peaksSize: Int,
+        fallbackRate: Double,
+    ): Int {
+        if (peaksSize <= 1) return 0
+        if (mediaDurationTicks > 0L) {
+            val totalSecs = mediaDurationTicks.toDouble() / TPS.toDouble()
+            if (totalSecs > 0.0) {
+                val frac = (secs.coerceAtLeast(0.0) / totalSecs).coerceIn(0.0, 1.0)
+                return floor(frac * peaksSize.toDouble()).toInt().coerceIn(0, peaksSize - 1)
+            }
+        }
+        return (secs * fallbackRate).toInt().coerceIn(0, peaksSize - 1)
+    }
 }

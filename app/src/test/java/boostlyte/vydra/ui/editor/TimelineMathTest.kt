@@ -105,4 +105,24 @@ class TimelineMathTest {
         val tops = TimelineMath.laneTops(listOf(64f), 0, 2f, 100f, 0f)
         assertArrayEquals(floatArrayOf(18f), tops, 0.01f)
     }
+
+    @Test
+    fun waveBucketIndexSpansFullAudioDurationEvenWhenPeaksAreCapped() {
+        // 3-minute audio (~10,800 requested buckets at 60/s), capped to e.g. 4096 or 16384 buckets
+        val dur3Min = 180L * TPS
+        val peaksSize = 4096
+        assertEquals(0, TimelineMath.waveBucketIndex(0.0, dur3Min, peaksSize, MediaCache.WAVE_RATE))
+        val midIdx = TimelineMath.waveBucketIndex(90.0, dur3Min, peaksSize, MediaCache.WAVE_RATE)
+        assertTrue("Expected midpoint near 2048, got $midIdx", midIdx in 2046..2049)
+        val threeQuarterIdx = TimelineMath.waveBucketIndex(135.0, dur3Min, peaksSize, MediaCache.WAVE_RATE)
+        assertTrue("Expected 75% near 3072, got $threeQuarterIdx", threeQuarterIdx in 3070..3073)
+        assertEquals(peaksSize - 1, TimelineMath.waveBucketIndex(180.0, dur3Min, peaksSize, MediaCache.WAVE_RATE))
+
+        // 20-minute audio on a 2 GB RAM device capped at 16,384 buckets
+        val dur20Min = 1200L * TPS
+        val lowRamCap = 16_384
+        val tenMinIdx = TimelineMath.waveBucketIndex(600.0, dur20Min, lowRamCap, MediaCache.WAVE_RATE)
+        assertTrue("Expected 10min mark near 8192, got $tenMinIdx", tenMinIdx in 8190..8194)
+        assertEquals(lowRamCap - 1, TimelineMath.waveBucketIndex(1200.0, dur20Min, lowRamCap, MediaCache.WAVE_RATE))
+    }
 }
