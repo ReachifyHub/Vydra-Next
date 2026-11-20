@@ -1,109 +1,70 @@
-# Release pipeline: pushing a version tag (v0.0.2-beta, v0.2.0, …) builds the release APK,
-# signs it when release keystore secrets are configured, and creates a draft GitHub release.
-# A manual run (Actions › Release › Run workflow) builds the APK and attaches it as an artifact.
-name: Release
+name: Build Release APK
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  apk:
-    name: Release APK
+  build:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
-      - id: v
-        name: Resolve version
-        run: |
-          listed="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
-          echo "version=$v" >>"$GITHUB_OUTPUT"
-          echo "### v$v (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/setup-java@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Release APK
+        run: chmod +x gradlew && ./gradlew assembleRelease
+
+      - name: Sign Android Release
+        uses: r0adkll/sign-android-release@v1
+        id: sign
+        env:
+          BUILD_TOOLS_VERSION: '34.0.0'
         with:
-          gradle-version: '9.3.1'
+          releaseDirectory: app/build/outputs/apk/release
+          signingKeyBase64: ${{ secrets.KEYSTORE_BASE64 || secrets.kEYSTORE_BASE64 }}
+          alias: ${{ secrets.KEY_ALIAS }}
+          keyStorePassword: ${{ secrets.KEYSTORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
 
-      - name: Release key
-        env:
-          KEYSTORE_BASE64: ${{ secrets.FILMCRAFT_KEYSTORE_BASE64 }}
+      - name: Collect Release APK Artifacts
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d >"$RUNNER_TEMP/release.p12"
-            echo "FILMCRAFT_KEYSTORE=$RUNNER_TEMP/release.p12" >>"$GITHUB_ENV"
-          elif [ "$GITHUB_REF_TYPE" = tag ]; then
-            echo "::error::No release key: a release is never unsigned"
-            exit 1
-          else
-            echo "::warning::No release key: this dry run's APK stays unsigned"
-          fi
+          mkdir -p release-artifacts
 
-      - name: Build release APK
-        env:
-          VERSION: ${{ steps.v.outputs.version }}
-        run: |
-          gradle :app:assembleRelease --no-daemon
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp app/build/outputs/apk/release/app-release-unsigned.apk "$GITHUB_WORKSPACE/dist/vydra-android-$VERSION.apk"
+          found=0
 
-      - name: Sign APK
-        if: env.FILMCRAFT_KEYSTORE != ''
-        env:
-          FILMCRAFT_KEYSTORE_PASSWORD: ${{ secrets.FILMCRAFT_KEYSTORE_PASSWORD }}
-          FILMCRAFT_KEY_ALIAS: ${{ secrets.FILMCRAFT_KEY_ALIAS }}
-          FILMCRAFT_KEY_PASSWORD: ${{ secrets.FILMCRAFT_KEY_PASSWORD }}
-        run: |
-          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner"
-          for apk in dist/*.apk; do
-            "$apksigner" sign --ks "$FILMCRAFT_KEYSTORE" --ks-key-alias "$FILMCRAFT_KEY_ALIAS" \
-              --ks-pass env:FILMCRAFT_KEYSTORE_PASSWORD --key-pass env:FILMCRAFT_KEY_PASSWORD \
-              --lineage .github/signing/lightcraft-to-artcraft.lineage --rotation-min-sdk-version 28 \
-              --v1-signing-enabled false --v2-signing-enabled false --v3-signing-enabled true \
-              --v4-signing-enabled false --alignment-preserved true "$apk"
+          for apk in app/build/outputs/apk/release/*-signed.apk; do
+            if [ -f "$apk" ]; then
+              cp "$apk" "release-artifacts/Vydra-release.apk"
+              found=1
+            fi
           done
 
-      - uses: actions/upload-artifact@v4
+          if [ "$found" -eq 0 ]; then
+            for apk in app/build/outputs/apk/release/*.apk; do
+              if [ -f "$apk" ]; then
+                cp "$apk" "release-artifacts/Vydra-release.apk"
+              fi
+            done
+          fi
+
+          ls -lh release-artifacts/
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: release-apk
-          path: dist/*
+          name: vydra-release-apk
+          path: release-artifacts/*.apk
           if-no-files-found: error
-
-      - name: Remove the release key
-        if: always()
-        run: rm -f "$RUNNER_TEMP/release.p12"
-
-  release:
-    name: GitHub Release
-    needs: apk
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-apk
-          path: dist
-
-      - name: Draft the release
-        run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
-          echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+          retention-days: 30
