@@ -12,8 +12,8 @@ android {
         applicationId = "com.aistudio.filmcraft.kmqzvx"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0-beta"
+        versionCode = 2
+        versionName = "0.1.1-beta"
 
         buildConfigField("String", "SUPABASE_URL", "\"https://rqnbumhburadomrdmzhp.supabase.co\"")
         buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"sb_publishable_TuNGrwbWqxVwv8G6t6GxdA_H89LLk8G\"")
