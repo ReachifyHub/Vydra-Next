@@ -307,9 +307,10 @@ private fun Preview(ed: EditorController, modifier: Modifier) {
     val scope = rememberCoroutineScope()
     val sel = ed.selectedClip
     val movable = sel != null && sel.kind != ClipKind.AUDIO && sel.kind != ClipKind.MISSING && ed.panel !is Panel.TextInput
+    val insideClip = sel != null && ed.playhead >= sel.start && ed.playhead <= sel.start + sel.duration
     var placement by remember { mutableStateOf<Placement?>(null) }
-    LaunchedEffect(sel?.id, t?.revision) {
-        placement = if (movable && sel != null) ed.placementOf(sel.id) else null
+    LaunchedEffect(sel?.id, t?.revision, if (sel?.visualKeyframes?.isNotEmpty() == true) ed.playhead else 0L) {
+        placement = if (movable) ed.placementOf(sel.id) else null
     }
     BoxWithConstraints(modifier.background(Fc.Black).testTag("editor_player_area"), contentAlignment = Alignment.Center) {
         val aspect = if (t != null && t.height.toInt() > 0) t.width.toFloat() / t.height.toFloat() else 9f / 16f
@@ -418,6 +419,33 @@ private fun Preview(ed: EditorController, modifier: Modifier) {
                         .testTag("editor_proxy_badge"),
                 ) {
                     Text("Optimizing preview…", style = FcType.Badge, color = Fc.Title)
+                }
+            }
+        }
+        if (movable && insideClip) {
+            val rel = (ed.playhead - sel.start).coerceIn(0L, sel.duration)
+            val tol = maxOf(ed.frameTicks * 2, (boostlyte.vydra.core.TPS * 0.08).toLong())
+            val hasKf = sel.visualKeyframes.any { abs(it.timeOffsetTicks - rel) <= tol }
+            Box(Modifier.size(boxW, boxH)) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .size(48.dp)
+                        .clickable(role = Role.Button) { ed.toggleVisualKeyframe() }
+                        .testTag("preview_keyframe_button")
+                        .semantics { contentDescription = if (hasKf) "Remove keyframe" else "Add keyframe" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(if (hasKf) Fc.Accent else Fc.Layer1.copy(alpha = 0.78f))
+                            .border(1.dp, if (hasKf) Color.White else Fc.Divider, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        boostlyte.vydra.ui.GlyphIcon(Glyphs.keyframe(filled = hasKf), Color.White, size = 16.dp)
+                    }
                 }
             }
         }

@@ -67,6 +67,14 @@ data class KenBurnsTransform(
     val panY: Float,
 )
 
+data class ClipAnimTransform(
+    val alpha: Float = 1f,
+    val scale: Float = 1f,
+    val offsetXFrac: Float = 0f,
+    val offsetYFrac: Float = 0f,
+    val rotationDeg: Float = 0f,
+)
+
 object PresetsCatalog {
     val LOOKS: List<LookSpec> = listOf(
         LookSpec("colorful", "Colorful", saturation = 35.0, vibrance = 25.0, contrast = 10.0),
@@ -290,6 +298,109 @@ object PresetsCatalog {
         )
     }
 
+    val CLIP_ANIMATIONS: List<PresetInfo> = listOf(
+        PresetInfo("fade", "Fade"),
+        PresetInfo("slide_left", "Slide left"),
+        PresetInfo("slide_right", "Slide right"),
+        PresetInfo("slide_up", "Slide up"),
+        PresetInfo("slide_down", "Slide down"),
+        PresetInfo("zoom_in", "Zoom in"),
+        PresetInfo("zoom_out", "Zoom out"),
+        PresetInfo("pop", "Pop"),
+        PresetInfo("spin", "Spin"),
+    )
+
+    fun findClipAnimation(id: String): PresetInfo? = CLIP_ANIMATIONS.firstOrNull { it.id == id }
+
+    fun computeClipAnimation(
+        animIn: String,
+        animInDuration: Long,
+        animOut: String,
+        animOutDuration: Long,
+        relTimeTicks: Long,
+        clipDurationTicks: Long,
+    ): ClipAnimTransform {
+        if (clipDurationTicks <= 0L) return ClipAnimTransform()
+        var alpha = 1f
+        var scale = 1f
+        var offX = 0f
+        var offY = 0f
+        var rot = 0f
+
+        val clampedRel = relTimeTicks.coerceIn(0L, clipDurationTicks)
+
+        if (animIn.isNotEmpty() && animInDuration > 0L) {
+            val dur = animInDuration.coerceAtMost(clipDurationTicks).coerceAtLeast(1L)
+            if (clampedRel < dur) {
+                val p = (clampedRel.toDouble() / dur.toDouble()).toFloat().coerceIn(0f, 1f)
+                val inv = 1f - p
+                val easeOut = 1f - inv * inv * inv
+                val rem = 1f - easeOut
+                when (animIn) {
+                    "fade" -> alpha *= easeOut
+                    "slide_left" -> { offX += rem; alpha *= (0.35f + 0.65f * easeOut) }
+                    "slide_right" -> { offX -= rem; alpha *= (0.35f + 0.65f * easeOut) }
+                    "slide_up" -> { offY += rem; alpha *= (0.35f + 0.65f * easeOut) }
+                    "slide_down" -> { offY -= rem; alpha *= (0.35f + 0.65f * easeOut) }
+                    "zoom_in" -> { scale *= (0.35f + 0.65f * easeOut); alpha *= easeOut }
+                    "zoom_out" -> { scale *= (1.45f - 0.45f * easeOut); alpha *= easeOut }
+                    "pop" -> {
+                        val s = if (p < 0.72f) {
+                            val k = p / 0.72f
+                            0.2f + 0.92f * (1f - (1f - k) * (1f - k))
+                        } else {
+                            val k = (p - 0.72f) / 0.28f
+                            1.12f - 0.12f * k
+                        }
+                        scale *= s
+                        alpha *= (p / 0.3f).coerceIn(0f, 1f)
+                    }
+                    "spin" -> {
+                        rot += -180f * rem
+                        scale *= (0.4f + 0.6f * easeOut)
+                        alpha *= easeOut
+                    }
+                }
+            }
+        }
+
+        if (animOut.isNotEmpty() && animOutDuration > 0L) {
+            val dur = animOutDuration.coerceAtMost(clipDurationTicks).coerceAtLeast(1L)
+            val outStart = (clipDurationTicks - dur).coerceAtLeast(0L)
+            if (clampedRel >= outStart) {
+                val p = ((clampedRel - outStart).toDouble() / dur.toDouble()).toFloat().coerceIn(0f, 1f)
+                val easeIn = p * p * p
+                when (animOut) {
+                    "fade" -> alpha *= (1f - easeIn)
+                    "slide_left" -> { offX -= easeIn; alpha *= (1f - 0.65f * easeIn) }
+                    "slide_right" -> { offX += easeIn; alpha *= (1f - 0.65f * easeIn) }
+                    "slide_up" -> { offY -= easeIn; alpha *= (1f - 0.65f * easeIn) }
+                    "slide_down" -> { offY += easeIn; alpha *= (1f - 0.65f * easeIn) }
+                    "zoom_in" -> { scale *= (1f + 0.45f * easeIn); alpha *= (1f - easeIn) }
+                    "zoom_out" -> { scale *= (1f - 0.65f * easeIn); alpha *= (1f - easeIn) }
+                    "pop" -> {
+                        val s = if (p < 0.28f) 1f + 0.12f * (p / 0.28f) else (1.12f * (1f - (p - 0.28f) / 0.72f)).coerceAtLeast(0.1f)
+                        scale *= s
+                        alpha *= (1f - p * p)
+                    }
+                    "spin" -> {
+                        rot += 180f * easeIn
+                        scale *= (1f - 0.6f * easeIn)
+                        alpha *= (1f - easeIn)
+                    }
+                }
+            }
+        }
+
+        return ClipAnimTransform(
+            alpha = alpha.coerceIn(0f, 1f),
+            scale = scale.coerceIn(0.05f, 3f),
+            offsetXFrac = offX,
+            offsetYFrac = offY,
+            rotationDeg = rot,
+        )
+    }
+
     /** Procedural demo scene bitmaps used by effect & transition picker previews. */
     fun demoSceneBitmap(kind: String, size: Int): Bitmap {
         val s = size.coerceIn(16, 256)
@@ -398,6 +509,8 @@ fun effectPresets(): List<PresetInfo> = PresetsCatalog.EFFECTS.map { PresetInfo(
 fun transitionPresets(): List<PresetInfo> = PresetsCatalog.TRANSITIONS.map { PresetInfo(it.id, it.name) }
 
 fun textPresets(): List<PresetInfo> = PresetsCatalog.TEXT_PRESETS.map { PresetInfo(it.id, it.name) }
+
+fun clipAnimationPresets(): List<PresetInfo> = PresetsCatalog.CLIP_ANIMATIONS
 
 fun effectSample(effect: String, amount: Double, maxSide: UInt): Frame {
     if (effect.isNotEmpty() && PresetsCatalog.findEffect(effect) == null) {

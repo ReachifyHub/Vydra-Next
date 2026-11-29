@@ -106,6 +106,7 @@ private fun ToolRow(tools: List<Tool>, back: (() -> Unit)?, deep: Boolean, modif
 }
 
 private fun addTools(ed: EditorController) = listOf(
+    Tool("editor_tool_overlay", "Overlay", LucideIcons.PictureInPicture2.glyph()) { ed.addOverlay(PickKind.PhotosAndVideos) },
     Tool("editor_tool_audio", "Audio", LucideIcons.Music.glyph()) { ed.submenu = Submenu.AddAudio },
     Tool("editor_tool_text", "Text", LucideIcons.Type.glyph()) { ed.panel = Panel.TextInput(null) },
     Tool("editor_tool_captions", "Captions", LucideIcons.Captions.glyph(), enabled = ed.duration > 0) { ed.panel = Panel.Captions },
@@ -113,6 +114,7 @@ private fun addTools(ed: EditorController) = listOf(
     Tool("editor_tool_files", "Files", LucideIcons.File.glyph()) { ed.submenu = Submenu.Files },
     Tool("editor_tool_blank", "Blank", LucideIcons.RectangleHorizontal.glyph()) { ed.addBlank() },
     Tool("editor_tool_aspect_ratio", "Aspect ratio", LucideIcons.Ratio.glyph()) { ed.panel = Panel.AspectRatio },
+    Tool("editor_tool_canvas", "Canvas", LucideIcons.PaintBucket.glyph()) { ed.panel = Panel.Canvas },
 )
 
 private fun addAudioTools(ed: EditorController) = listOf(
@@ -124,6 +126,7 @@ private fun addAudioTools(ed: EditorController) = listOf(
 
 private fun filesTools(ed: EditorController) = listOf(
     Tool("editor_tool_files_visual", "Images and videos", LucideIcons.Images.glyph()) { ed.addMedia(PickKind.FilesVisual) },
+    Tool("editor_tool_files_overlay", "Overlay files", LucideIcons.PictureInPicture2.glyph()) { ed.addOverlay(PickKind.FilesVisual) },
     Tool("editor_tool_files_folder", "Import folder", LucideIcons.FolderOpen.glyph()) { ed.addMedia(PickKind.FolderVisual) },
 )
 
@@ -140,19 +143,30 @@ private fun clipTools(ed: EditorController, c: ClipInfo): List<Tool> {
     val replace = Tool("editor_tool_replace", "Replace", LucideIcons.Replace.glyph()) { ed.replaceSelected() }
     val onMain = ed.isMain(c.id)
     val picture = listOfNotNull(
+        Tool("editor_tool_keyframes", "Keyframe", Glyphs.keyframe(filled = c.visualKeyframes.isNotEmpty()), active = ed.panel == Panel.Keyframes) { ed.panel = Panel.Keyframes },
+        Tool("editor_tool_adjust", "Adjust", LucideIcons.SlidersHorizontal.glyph()) { ed.panel = Panel.Adjust },
         Tool("editor_tool_filters", "Filters", LucideIcons.SwatchBook.glyph()) { ed.panel = Panel.Filters },
         if (onMain) Tool("editor_tool_effects", "Effects", LucideIcons.WandSparkles.glyph()) { ed.panel = Panel.Effects } else null,
+        Tool("editor_tool_mask", "Mask", LucideIcons.CircleDashed.glyph(), active = ed.panel == Panel.Mask || c.mask.shape != boostlyte.vydra.core.MaskShape.NONE) { ed.panel = Panel.Mask },
+        Tool("editor_tool_blend", "Blend", LucideIcons.Blend.glyph(), active = ed.panel == Panel.Blend || c.blendMode != boostlyte.vydra.core.BlendModeKind.NORMAL) { ed.panel = Panel.Blend },
+        Tool("editor_tool_chroma_key", "Chroma key", LucideIcons.Pipette.glyph(), active = ed.panel == Panel.ChromaKey || c.chromaKey.enabled) { ed.panel = Panel.ChromaKey },
+        Tool("editor_tool_crop", "Crop", LucideIcons.Crop.glyph()) { ed.panel = Panel.Crop },
+        Tool("editor_tool_animation", "Animation", LucideIcons.Sparkles.glyph()) { ed.panel = Panel.Animation },
         Tool("editor_tool_opacity", "Opacity", Glyphs.Checker) { ed.panel = Panel.Opacity },
         // Lucide names these by their axis line: "flip-vertical-2" has left/right arrows (a mirror)
         // one-tap toggles with no on/off look: the preview shows which way the picture faces
         Tool("editor_tool_flip_h", "Mirror", LucideIcons.FlipVertical2.glyph()) { ed.toggleMirror() },
         Tool("editor_tool_flip_v", "Flip", LucideIcons.FlipHorizontal2.glyph()) { ed.toggleFlip() },
+        Tool("editor_tool_switch_track", if (onMain) "To overlay" else "To main", LucideIcons.ArrowUpDown.glyph()) { ed.switchTrack() },
     )
     return when (c.kind) {
         ClipKind.MISSING -> listOf(delete, replace)
         ClipKind.TEXT -> listOf(
             Tool("editor_tool_edit_text", "Edit text", LucideIcons.Keyboard.glyph()) { ed.panel = Panel.TextInput(c.id) },
             Tool("editor_tool_style", "Style", LucideIcons.Paintbrush.glyph()) { ed.panel = Panel.TextStyle },
+            Tool("editor_tool_keyframes", "Keyframe", Glyphs.keyframe(filled = c.visualKeyframes.isNotEmpty()), active = ed.panel == Panel.Keyframes) { ed.panel = Panel.Keyframes },
+            Tool("editor_tool_animation", "Animation", LucideIcons.Sparkles.glyph()) { ed.panel = Panel.Animation },
+            Tool("editor_tool_opacity", "Opacity", Glyphs.Checker) { ed.panel = Panel.Opacity },
             split, delete, duplicate,
         )
         ClipKind.AUDIO -> listOfNotNull(
@@ -160,6 +174,7 @@ private fun clipTools(ed: EditorController, c: ClipInfo): List<Tool> {
             split, delete,
             Tool("editor_tool_volume", "Volume", (if (c.muted) LucideIcons.VolumeX else LucideIcons.Volume2).glyph()) { ed.panel = Panel.Volume },
             Tool("editor_tool_fade", "Fade", LucideIcons.ChartSpline.glyph()) { ed.panel = Panel.Fade },
+            Tool("editor_tool_denoise", "Denoise", LucideIcons.AudioWaveform.glyph()) { ed.panel = Panel.Denoise },
             duplicate, replace,
         )
         ClipKind.BLANK -> listOf(split, delete, duplicate, replace)
@@ -180,12 +195,14 @@ private fun captionTools(ed: EditorController, id: ULong) = listOf(
 
 private fun retimeTools(ed: EditorController, c: ClipInfo) = listOf(
     Tool("editor_tool_speed", "Speed", LucideIcons.Gauge.glyph(), active = ed.panel == Panel.Speed) { ed.panel = Panel.Speed },
+    Tool("editor_tool_speed_curve", "Curve", LucideIcons.ChartSpline.glyph(), active = ed.panel == Panel.SpeedCurve || c.speedCurve.size >= 2) { ed.panel = Panel.SpeedCurve },
     Tool("editor_tool_freeze", "Freeze", LucideIcons.Snowflake.glyph(), enabled = ed.playhead >= c.start && ed.playhead < c.start + c.duration - ed.frameTicks) { ed.freeze() },
 )
 
 private fun clipAudioTools(ed: EditorController, c: ClipInfo) = listOf(
     Tool("editor_tool_volume", "Volume", (if (c.muted) LucideIcons.VolumeX else LucideIcons.Volume2).glyph(), active = ed.panel == Panel.Volume) { ed.panel = Panel.Volume },
     Tool("editor_tool_fade", "Fade", LucideIcons.ChartSpline.glyph(), active = ed.panel == Panel.Fade) { ed.panel = Panel.Fade },
+    Tool("editor_tool_denoise", "Denoise", LucideIcons.AudioWaveform.glyph(), active = ed.panel == Panel.Denoise) { ed.panel = Panel.Denoise },
     Tool("editor_tool_extract_audio", "Extract audio", LucideIcons.AudioLines.glyph(), enabled = c.speed < 5.0) { ed.extractAudio() },
 )
 

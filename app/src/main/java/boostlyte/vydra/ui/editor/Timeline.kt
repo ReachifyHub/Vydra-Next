@@ -714,6 +714,36 @@ private fun DrawScope.drawClip(
             }
             else -> {}
         }
+        // Speed curve badge on video clips
+        if (c.kind == ClipKind.VIDEO && c.speedCurve.size >= 2) {
+            val lay = measurer.measure("Curve", TextStyle(fontFamily = Inter, fontSize = 10.sp, color = Color.White), maxLines = 1)
+            val bx = max(r.left, 0f) + 4 * dp
+            val by = r.top + 3 * dp
+            if (bx + lay.size.width + 8 * dp < r.right) {
+                drawRoundRect(Fc.Accent.copy(alpha = 0.85f), Offset(bx, by), Size(lay.size.width + 6 * dp, lay.size.height + 2 * dp), CornerRadius(4 * dp))
+                drawText(lay, topLeft = Offset(bx + 3 * dp, by + 1 * dp))
+            }
+        }
+        // Visual keyframe diamond markers (position/scale/rotation/opacity)
+        if ((c.kind == ClipKind.VIDEO || c.kind == ClipKind.IMAGE || c.kind == ClipKind.TEXT) && c.visualKeyframes.isNotEmpty()) {
+            val kr = 4.2f * dp
+            val ky = r.bottom - (if (waveH > 0f) waveH + 8 * dp else 8 * dp)
+            val x0 = max(r.left, 0f)
+            val x1 = min(r.right, size.width)
+            for (kf in c.visualKeyframes) {
+                val kx = r.left + (kf.timeOffsetTicks.toDouble() / TPS * ed.pxPerSecond).toFloat()
+                if (kx < x0 - kr || kx > x1 + kr) continue
+                val diamond = Path().apply {
+                    moveTo(kx, ky - kr)
+                    lineTo(kx + kr, ky)
+                    lineTo(kx, ky + kr)
+                    lineTo(kx - kr, ky)
+                    close()
+                }
+                drawPath(diamond, Fc.AccentLight)
+                drawPath(diamond, Color.White, style = Stroke(1 * dp))
+            }
+        }
     }
     if (!selected) {
         drawRoundRect(colors.ring, r.topLeft + Offset(0.5f * dp, 0.5f * dp), Size(r.width - dp, r.height - dp), CornerRadius(4 * dp), style = Stroke(1 * dp))
@@ -782,9 +812,12 @@ private fun DrawScope.drawWave(ed: EditorController, c: ClipInfo, left: Float, r
     path.moveTo(x0, bottom)
     var x = x0
     var firstPoint = true
-    val gain = c.volume.coerceIn(0.0, 2.0)
+    val hasKeyframes = c.volumeKeyframes.isNotEmpty()
     while (x <= x1) {
-        val secs = ((x - left) / ed.pxPerSecond).toDouble() * c.speed + c.sourceIn.toDouble() / TPS
+        val secsInClip = ((x - left) / ed.pxPerSecond).toDouble()
+        val relTicks = (secsInClip * TPS).toLong().coerceIn(0L, c.duration)
+        val gain = boostlyte.vydra.core.TimelineEdits.effectiveVolumeAt(c.volume, c.volumeKeyframes, relTicks)
+        val secs = secsInClip * c.speed + c.sourceIn.toDouble() / TPS
         val i = TimelineMath.waveBucketIndex(secs, c.mediaDuration, peaks.size, MediaCache.WAVE_RATE)
         val v = sqrt((peaks[i] * gain).coerceIn(0.0, 1.0)).toFloat()
         val y = bottom - v * h * WAVE_SCALE
@@ -797,6 +830,39 @@ private fun DrawScope.drawWave(ed: EditorController, c: ClipInfo, left: Float, r
     path.close()
     drawPath(path, fill)
     drawPath(outline, line, style = Stroke(0.66f * dp))
+
+    if (hasKeyframes) {
+        fun yForVol(vol: Double): Float {
+            val frac = (vol.coerceIn(0.0, 2.0) / 2.0).toFloat()
+            return bottom - (0.12f + 0.76f * frac) * h
+        }
+        val envPath = Path()
+        val startVol = boostlyte.vydra.core.TimelineEdits.effectiveVolumeAt(c.volume, c.volumeKeyframes, 0L)
+        envPath.moveTo(left, yForVol(startVol))
+        for (kf in c.volumeKeyframes) {
+            val kx = left + (kf.timeOffsetTicks.toDouble() / TPS * ed.pxPerSecond).toFloat()
+            envPath.lineTo(kx, yForVol(kf.volume))
+        }
+        val endVol = boostlyte.vydra.core.TimelineEdits.effectiveVolumeAt(c.volume, c.volumeKeyframes, c.duration)
+        envPath.lineTo(right, yForVol(endVol))
+        drawPath(envPath, Fc.AccentLight.copy(alpha = 0.9f), style = Stroke(1.3f * dp))
+
+        val r = 4 * dp
+        for (kf in c.volumeKeyframes) {
+            val kx = left + (kf.timeOffsetTicks.toDouble() / TPS * ed.pxPerSecond).toFloat()
+            if (kx < x0 - r || kx > x1 + r) continue
+            val ky = yForVol(kf.volume)
+            val diamond = Path().apply {
+                moveTo(kx, ky - r)
+                lineTo(kx + r, ky)
+                lineTo(kx, ky + r)
+                lineTo(kx - r, ky)
+                close()
+            }
+            drawPath(diamond, Fc.Accent)
+            drawPath(diamond, Color.White, style = Stroke(1 * dp))
+        }
+    }
 }
 
 /** How much of a waveform lane a full-scale peak fills (after the square root). */

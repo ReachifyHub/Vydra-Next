@@ -107,6 +107,97 @@ data class TextStyle(
     val width: Double,
 )
 
+enum class CanvasBgMode { BLACK, COLOR, GRADIENT, BLUR }
+
+data class CanvasBgSettings(
+    val mode: CanvasBgMode = CanvasBgMode.BLACK,
+    val color: UInt = 0xFF000000u,
+    val color2: UInt = 0xFF1A1A2Eu,
+    val blur: Double = 0.5,
+)
+
+data class AdjustSettings(
+    val brightness: Double = 0.0,
+    val contrast: Double = 0.0,
+    val saturation: Double = 0.0,
+    val highlights: Double = 0.0,
+    val shadows: Double = 0.0,
+    val temperature: Double = 0.0,
+    val tint: Double = 0.0,
+    val sharpen: Double = 0.0,
+    val vignette: Double = 0.0,
+    val fade: Double = 0.0,
+    val grain: Double = 0.0,
+) {
+    val isIdentity: Boolean
+        get() = kotlin.math.abs(brightness) < 0.01 &&
+            kotlin.math.abs(contrast) < 0.01 &&
+            kotlin.math.abs(saturation) < 0.01 &&
+            kotlin.math.abs(highlights) < 0.01 &&
+            kotlin.math.abs(shadows) < 0.01 &&
+            kotlin.math.abs(temperature) < 0.01 &&
+            kotlin.math.abs(tint) < 0.01 &&
+            kotlin.math.abs(sharpen) < 0.01 &&
+            kotlin.math.abs(vignette) < 0.01 &&
+            kotlin.math.abs(fade) < 0.01 &&
+            kotlin.math.abs(grain) < 0.01
+}
+
+data class CropRect(
+    val left: Double = 0.0,
+    val top: Double = 0.0,
+    val right: Double = 1.0,
+    val bottom: Double = 1.0,
+) {
+    val isFull: Boolean
+        get() = left <= 0.001 && top <= 0.001 && right >= 0.999 && bottom >= 0.999
+}
+
+data class VolumeKeyframe(
+    val timeOffsetTicks: Long,
+    val volume: Double,
+)
+
+data class VisualKeyframe(
+    val timeOffsetTicks: Long,
+    val posX: Double,
+    val posY: Double,
+    val scale: Double,
+    val rotation: Double,
+    val opacity: Double,
+)
+
+data class SpeedCurvePoint(
+    val pos: Double,
+    val speed: Double,
+)
+
+enum class MaskShape { NONE, LINEAR, MIRROR, CIRCLE, RECTANGLE, HEART, STAR }
+
+data class MaskSettings(
+    val shape: MaskShape = MaskShape.NONE,
+    val centerX: Double = 0.5,
+    val centerY: Double = 0.5,
+    val scaleX: Double = 0.7,
+    val scaleY: Double = 0.7,
+    val rotation: Double = 0.0,
+    val feather: Double = 0.1,
+    val cornerRadius: Double = 0.15,
+    val invert: Boolean = false,
+)
+
+enum class BlendModeKind { NORMAL, MULTIPLY, SCREEN, OVERLAY, DARKEN, LIGHTEN, ADD, SOFT_LIGHT }
+
+data class ChromaKeySettings(
+    val enabled: Boolean = false,
+    val keyColor: UInt = 0xFF00D040u,
+    val similarity: Double = 0.35,
+    val smoothness: Double = 0.15,
+    val spill: Double = 0.35,
+)
+
+enum class CaptionAnimStyle { NONE, WORD_HIGHLIGHT, WORD_POP, KARAOKE_BOX, FADE_UP, TYPEWRITER }
+
 data class ClipInfo(
     val id: ULong,
     val item: ULong,
@@ -137,6 +228,19 @@ data class ClipInfo(
     val voiceover: Boolean,
     val speech: Boolean,
     val audioClip: ULong?,
+    val adjust: AdjustSettings = AdjustSettings(),
+    val crop: CropRect = CropRect(),
+    val animIn: String = "",
+    val animInDuration: Long = (0.5 * TPS).toLong(),
+    val animOut: String = "",
+    val animOutDuration: Long = (0.5 * TPS).toLong(),
+    val denoise: Double = 0.0,
+    val volumeKeyframes: List<VolumeKeyframe> = emptyList(),
+    val visualKeyframes: List<VisualKeyframe> = emptyList(),
+    val speedCurve: List<SpeedCurvePoint> = emptyList(),
+    val mask: MaskSettings = MaskSettings(),
+    val blendMode: BlendModeKind = BlendModeKind.NORMAL,
+    val chromaKey: ChromaKeySettings = ChromaKeySettings(),
 )
 
 data class LaneInfo(
@@ -227,6 +331,7 @@ data class TimelineInfo(
     val hasTranscriptTimestamps: Boolean = false,
     val transcriptWordCount: Int = 0,
     val transcriptLanguage: String = "",
+    val canvasBg: CanvasBgSettings = CanvasBgSettings(),
 )
 
 data class ExportSettings(
@@ -294,6 +399,9 @@ data class CaptionLook(
     val scale: Double,
     val position: CaptionPosition,
     val background: Boolean,
+    val style: CaptionAnimStyle = CaptionAnimStyle.NONE,
+    val highlightColor: UInt = 0xFFFFD60Au,
+    val textColor: UInt = 0xFFFFFFFFu,
 )
 
 data class CaptionStatus(

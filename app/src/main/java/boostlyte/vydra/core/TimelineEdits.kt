@@ -115,6 +115,77 @@ object TimelineEdits {
         return ids
     }
 
+    fun addOverlay(store: ProjectStore, paths: List<String>): List<Long> {
+        val imported = importMedia(store, paths)
+        val ids = mutableListOf<Long>()
+        store.recordEdit("Add overlay") { snap ->
+            var cursor = snap.snap(snap.playhead)
+            for (item in imported) {
+                val rec = snap.items[item.id.toLong()] ?: continue
+                if (rec.kind == ClipKind.AUDIO) {
+                    val c = addAudioRecord(snap, rec, cursor)
+                    ids += c.id
+                    cursor = c.end
+                    continue
+                }
+                val dur = clipInitialDuration(snap, rec)
+                val lane = pickOverlayLane(snap, cursor, cursor + dur)
+                val cid = snap.allocId()
+                lane.clips += ClipRecord(
+                    id = cid,
+                    itemId = rec.id,
+                    kind = rec.kind,
+                    start = cursor,
+                    duration = dur,
+                    name = rec.name,
+                    scale = 0.65,
+                )
+                lane.sort()
+                cursor += dur
+                ids += cid
+            }
+            ids.lastOrNull()?.let {
+                snap.selectedClip = it
+                snap.selectedTransition = null
+            }
+        }
+        return ids
+    }
+
+    fun switchTrack(store: ProjectStore, clipId: Long) {
+        val loc = findClipOrThrow(store.snapshot, clipId)
+        if (!loc.isVideo || loc.clip.kind == ClipKind.TEXT || loc.clip.kind == ClipKind.BLANK) {
+            throw MobileException("Only photo or video clips can switch tracks.")
+        }
+        store.recordEdit(if (loc.isMain) "Move to overlay" else "Move to main") { snap ->
+            val cur = findClipOrThrow(snap, clipId)
+            val main = snap.videoLanes.first()
+            val oldRanges = mainRanges(main)
+            val c = cur.clip
+            if (cur.isMain) {
+                main.clips.removeAll { it.id == clipId }
+                main.transitions.removeAll { it.from == clipId || it.to == clipId }
+                val lane = pickOverlayLane(snap, c.start, c.end)
+                lane.clips += c
+                lane.sort()
+                rippleMain(snap)
+                followMain(snap, oldRanges)
+            } else {
+                snap.videoLanes[cur.laneIndex].clips.removeAll { it.id == clipId }
+                val insertIdx = main.clips.indexOfFirst { it.start > c.start }.let { if (it < 0) main.clips.size else it }
+                main.clips.add(insertIdx, c)
+                c.posX = null
+                c.posY = null
+                c.scale = 1.0
+                c.rotation = 0.0
+                c.visualKeyframes.clear()
+                snap.videoLanes.removeAll { it !== main && it.clips.isEmpty() }
+                rippleMain(snap)
+                followMain(snap, oldRanges)
+            }
+        }
+    }
+
     fun addAudio(store: ProjectStore, paths: List<String>): List<Long> {
         val imported = importMedia(store, paths)
         val ids = mutableListOf<Long>()
@@ -214,25 +285,93 @@ object TimelineEdits {
             val main = snap.videoLanes.first()
             val oldRanges = if (curLoc.isMain) mainRanges(main) else emptyMap()
             val leftDur = snap.snap(at - orig.start).coerceAtLeast(snap.frameDuration())
-            val rightDur = (orig.duration - leftDur).coerceAtLeast(snap.frameDuration())
+            val origTotalDur = orig.duration
+            val rightDur = (origTotalDur - leftDur).coerceAtLeast(snap.frameDuration())
             val rightStart = orig.start + leftDur
             val rightSourceIn = if (orig.kind == ClipKind.IMAGE || orig.kind == ClipKind.BLANK || orig.kind == ClipKind.TEXT) {
                 0L
             } else {
-                orig.sourceIn + (leftDur * abs(orig.speed)).roundToLong()
+                orig.sourceIn + SpeedCurveMath.sourceOffsetTicks(leftDur, origTotalDur, orig.speed, orig.speedCurve)
             }
 
             secondId = snap.allocId()
+            val origKeyframes = orig.volumeKeyframes.toList()
+            val origVisualKeyframes = orig.visualKeyframes.toList()
+            val origCurve = orig.speedCurve.toList()
+            val boundaryTransform = if (origVisualKeyframes.isNotEmpty()) effectiveTransformAt(snap, orig, leftDur) else null
             val right = orig.copyDeep().copy(
                 id = secondId,
                 start = rightStart,
                 duration = rightDur,
                 sourceIn = rightSourceIn,
                 fadeIn = 0L,
+                animIn = "",
             )
             orig.duration = leftDur
             orig.fadeOut = minOf(orig.fadeOut, leftDur)
+            orig.animOut = ""
             right.fadeOut = minOf(right.fadeOut, rightDur)
+
+            if (origCurve.size >= 2) {
+                val (leftCurve, rightCurve) = SpeedCurveMath.splitCurveAtTimelineTick(leftDur, origTotalDur, origCurve)
+                orig.speedCurve.clear()
+                orig.speedCurve.addAll(leftCurve)
+                right.speedCurve.clear()
+                right.speedCurve.addAll(rightCurve)
+            }
+
+            if (origKeyframes.isNotEmpty()) {
+                val boundaryVol = effectiveVolumeAt(orig.volume, origKeyframes, leftDur)
+                orig.volumeKeyframes.clear()
+                orig.volumeKeyframes.addAll(origKeyframes.filter { it.timeOffsetTicks < leftDur })
+                orig.volumeKeyframes.add(VolumeKeyframe(leftDur, boundaryVol))
+                orig.volumeKeyframes.sortBy { it.timeOffsetTicks }
+
+                right.volumeKeyframes.clear()
+                right.volumeKeyframes.add(VolumeKeyframe(0L, boundaryVol))
+                for (kf in origKeyframes) {
+                    if (kf.timeOffsetTicks > leftDur) {
+                        val shifted = (kf.timeOffsetTicks - leftDur).coerceIn(0L, rightDur)
+                        right.volumeKeyframes.add(VolumeKeyframe(shifted, kf.volume))
+                    }
+                }
+                right.volumeKeyframes.sortBy { it.timeOffsetTicks }
+            }
+
+            if (origVisualKeyframes.isNotEmpty() && boundaryTransform != null) {
+                orig.visualKeyframes.clear()
+                orig.visualKeyframes.addAll(origVisualKeyframes.filter { it.timeOffsetTicks < leftDur })
+                orig.visualKeyframes.add(
+                    VisualKeyframe(
+                        leftDur,
+                        boundaryTransform.posX,
+                        boundaryTransform.posY,
+                        boundaryTransform.scale,
+                        boundaryTransform.rotation,
+                        boundaryTransform.opacity,
+                    ),
+                )
+                orig.visualKeyframes.sortBy { it.timeOffsetTicks }
+
+                right.visualKeyframes.clear()
+                right.visualKeyframes.add(
+                    VisualKeyframe(
+                        0L,
+                        boundaryTransform.posX,
+                        boundaryTransform.posY,
+                        boundaryTransform.scale,
+                        boundaryTransform.rotation,
+                        boundaryTransform.opacity,
+                    ),
+                )
+                for (kf in origVisualKeyframes) {
+                    if (kf.timeOffsetTicks > leftDur) {
+                        val shifted = (kf.timeOffsetTicks - leftDur).coerceIn(0L, rightDur)
+                        right.visualKeyframes.add(kf.copy(timeOffsetTicks = shifted))
+                    }
+                }
+                right.visualKeyframes.sortBy { it.timeOffsetTicks }
+            }
 
             if (curLoc.isVideo) {
                 val lane = snap.videoLanes[curLoc.laneIndex]
@@ -365,12 +504,48 @@ object TimelineEdits {
             val cur = findClipOrThrow(snap, clipId)
             val c = cur.clip
             val oldRanges = if (cur.isMain) mainRanges(snap.videoLanes.first()) else emptyMap()
-            val sourceSpan = (c.duration * abs(c.speed)).roundToLong()
+            val sourceSpan = SpeedCurveMath.sourceSpanTicksForClip(c.duration, c.speed, c.speedCurve)
             val newDur = snap.snap((sourceSpan / clamped).roundToLong()).coerceAtLeast(snap.frameDuration())
+            c.speedCurve.clear()
             c.speed = clamped
             c.duration = newDur
             c.fadeIn = minOf(c.fadeIn, newDur)
             c.fadeOut = minOf(c.fadeOut, newDur)
+            if (cur.isMain) {
+                rippleMain(snap)
+                followMain(snap, oldRanges)
+            } else if (cur.isVideo) {
+                snap.videoLanes[cur.laneIndex].sort()
+            } else {
+                snap.audioLanes[cur.laneIndex].sort()
+            }
+        }
+    }
+
+    fun setSpeedCurve(store: ProjectStore, clipId: Long, points: List<SpeedCurvePoint>) {
+        val loc = findClipOrThrow(store.snapshot, clipId)
+        if (loc.clip.kind != ClipKind.VIDEO && loc.clip.kind != ClipKind.AUDIO) {
+            throw MobileException("Speed curve only applies to video or audio clips.")
+        }
+        store.recordEdit("Speed curve", mergeKey = "sc:$clipId") { snap ->
+            val cur = findClipOrThrow(snap, clipId)
+            val c = cur.clip
+            val oldRanges = if (cur.isMain) mainRanges(snap.videoLanes.first()) else emptyMap()
+            val sourceSpan = SpeedCurveMath.sourceSpanTicksForClip(c.duration, c.speed, c.speedCurve)
+            if (points.size < 2) {
+                c.speedCurve.clear()
+                val spd = abs(c.speed).coerceIn(MIN_SPEED, MAX_SPEED)
+                c.duration = snap.snap((sourceSpan / spd).roundToLong()).coerceAtLeast(snap.frameDuration())
+            } else {
+                val norm = SpeedCurveMath.normalize(points)
+                val newDur = snap.snap(SpeedCurveMath.durationTicksForSourceSpan(sourceSpan, c.speed, norm)).coerceAtLeast(snap.frameDuration())
+                c.speedCurve.clear()
+                c.speedCurve.addAll(norm)
+                c.speed = 1.0
+                c.duration = newDur
+            }
+            c.fadeIn = minOf(c.fadeIn, c.duration)
+            c.fadeOut = minOf(c.fadeOut, c.duration)
             if (cur.isMain) {
                 rippleMain(snap)
                 followMain(snap, oldRanges)
@@ -395,8 +570,10 @@ object TimelineEdits {
             val orig = main.clips[idx]
             val at = snap.snap(snap.playhead).coerceIn(orig.start, (orig.end - snap.frameDuration()).coerceAtLeast(orig.start))
             val splitOffset = at - orig.start
-            val holdTime = orig.sourceIn + (splitOffset * abs(orig.speed)).roundToLong()
+            val origTotalDur = orig.duration
+            val holdTime = orig.sourceIn + SpeedCurveMath.sourceOffsetTicks(splitOffset, origTotalDur, orig.speed, orig.speedCurve)
             val freezeDur = snap.snap((2.0 * TPS).toLong()).coerceAtLeast(snap.frameDuration())
+            val tAtSplit = effectiveTransformAt(snap, orig, splitOffset)
 
             val margin = snap.frameDuration() * 2
             freezeId = snap.allocId()
@@ -413,23 +590,34 @@ object TimelineEdits {
                 effectAmount = orig.effectAmount,
                 mirrored = orig.mirrored,
                 flipped = orig.flipped,
-                opacity = orig.opacity,
-                posX = orig.posX,
-                posY = orig.posY,
-                scale = orig.scale,
-                rotation = orig.rotation,
+                opacity = tAtSplit.opacity,
+                posX = tAtSplit.posX,
+                posY = tAtSplit.posY,
+                scale = tAtSplit.scale,
+                rotation = tAtSplit.rotation,
                 frameHold = holdTime,
+                mask = orig.mask.copy(),
+                blendMode = orig.blendMode,
+                chromaKey = orig.chromaKey.copy(),
             )
 
             if (splitOffset > margin && orig.end - at > margin) {
                 val tailId = snap.allocId()
+                val tailDur = orig.end - at
                 val tail = orig.copyDeep().copy(
                     id = tailId,
                     start = at + freezeDur,
-                    duration = orig.end - at,
+                    duration = tailDur,
                     sourceIn = holdTime,
                     fadeIn = 0L,
                 )
+                if (orig.speedCurve.size >= 2) {
+                    val (lCurve, rCurve) = SpeedCurveMath.splitCurveAtTimelineTick(splitOffset, origTotalDur, orig.speedCurve)
+                    orig.speedCurve.clear()
+                    orig.speedCurve.addAll(lCurve)
+                    tail.speedCurve.clear()
+                    tail.speedCurve.addAll(rCurve)
+                }
                 orig.duration = splitOffset
                 for (tr in main.transitions) {
                     if (tr.from == orig.id) tr.from = tailId
@@ -452,7 +640,63 @@ object TimelineEdits {
         val v = volume.coerceIn(0.0, 2.0)
         val mk = if (merge) "vol:$clipId" else null
         store.recordEdit("Volume", mk) { snap ->
-            findClipOrThrow(snap, clipId).clip.volume = v
+            val c = findClipOrThrow(snap, clipId).clip
+            c.volume = v
+            if (c.volumeKeyframes.isNotEmpty()) {
+                val rel = (snap.snap(snap.playhead) - c.start).coerceIn(0L, c.duration)
+                val tol = max(snap.frameDuration() * 2, (TPS * 0.08).toLong())
+                val idx = c.volumeKeyframes.indexOfFirst { abs(it.timeOffsetTicks - rel) <= tol }
+                if (idx >= 0) {
+                    c.volumeKeyframes[idx] = c.volumeKeyframes[idx].copy(volume = v)
+                } else {
+                    c.volumeKeyframes.add(VolumeKeyframe(rel, v))
+                    c.volumeKeyframes.sortBy { it.timeOffsetTicks }
+                }
+            }
+        }
+    }
+
+    fun effectiveVolumeAt(baseVolume: Double, keyframes: List<VolumeKeyframe>, relTimeTicks: Long): Double {
+        if (keyframes.isEmpty()) return baseVolume.coerceIn(0.0, 2.0)
+        if (keyframes.size == 1 || relTimeTicks <= keyframes.first().timeOffsetTicks) {
+            return keyframes.first().volume.coerceIn(0.0, 2.0)
+        }
+        val last = keyframes.last()
+        if (relTimeTicks >= last.timeOffsetTicks) return last.volume.coerceIn(0.0, 2.0)
+        for (i in 0 until keyframes.lastIndex) {
+            val k0 = keyframes[i]
+            val k1 = keyframes[i + 1]
+            if (relTimeTicks in k0.timeOffsetTicks..k1.timeOffsetTicks) {
+                val span = (k1.timeOffsetTicks - k0.timeOffsetTicks).coerceAtLeast(1L)
+                val f = (relTimeTicks - k0.timeOffsetTicks).toDouble() / span.toDouble()
+                return (k0.volume + (k1.volume - k0.volume) * f).coerceIn(0.0, 2.0)
+            }
+        }
+        return baseVolume.coerceIn(0.0, 2.0)
+    }
+
+    fun toggleVolumeKeyframe(store: ProjectStore, clipId: Long, timeTicks: Long) {
+        store.recordEdit("Volume keyframe") { snap ->
+            val c = findClipOrThrow(snap, clipId).clip
+            val rel = (snap.snap(timeTicks) - c.start).coerceIn(0L, c.duration)
+            val tol = max(snap.frameDuration() * 2, (TPS * 0.08).toLong())
+            val existingIdx = c.volumeKeyframes.indexOfFirst { abs(it.timeOffsetTicks - rel) <= tol }
+            if (existingIdx >= 0) {
+                c.volumeKeyframes.removeAt(existingIdx)
+            } else {
+                val v = effectiveVolumeAt(c.volume, c.volumeKeyframes, rel)
+                c.volumeKeyframes.add(VolumeKeyframe(rel, v))
+                c.volumeKeyframes.sortBy { it.timeOffsetTicks }
+            }
+        }
+    }
+
+    fun clearVolumeKeyframes(store: ProjectStore, clipId: Long) {
+        store.recordEdit("Clear volume keyframes") { snap ->
+            val c = findClipOrThrow(snap, clipId).clip
+            val rel = (snap.snap(snap.playhead) - c.start).coerceIn(0L, c.duration)
+            c.volume = effectiveVolumeAt(c.volume, c.volumeKeyframes, rel)
+            c.volumeKeyframes.clear()
         }
     }
 
@@ -467,6 +711,26 @@ object TimelineEdits {
             val c = findClipOrThrow(snap, clipId).clip
             c.fadeIn = fadeIn.coerceIn(0L, c.duration)
             c.fadeOut = fadeOut.coerceIn(0L, c.duration)
+        }
+    }
+
+    fun setDenoise(store: ProjectStore, clipId: Long, amount: Double, merge: Boolean, all: Boolean) {
+        val clamped = amount.coerceIn(0.0, 1.0)
+        val mk = if (merge && !all) "denoise:$clipId" else null
+        store.recordEdit("Noise reduction", mk) { snap ->
+            if (all) {
+                for (lane in snap.audioLanes) {
+                    for (c in lane.clips) c.denoise = clamped
+                }
+                for (lane in snap.videoLanes) {
+                    for (c in lane.clips) {
+                        val item = snap.items[c.itemId]
+                        if (c.kind == ClipKind.VIDEO && item?.hasAudio == true) c.denoise = clamped
+                    }
+                }
+            } else {
+                findClipOrThrow(snap, clipId).clip.denoise = clamped
+            }
         }
     }
 
@@ -563,7 +827,188 @@ object TimelineEdits {
                     }
                 }
             } else {
-                findClipOrThrow(snap, clipId).clip.opacity = op
+                val c = findClipOrThrow(snap, clipId).clip
+                c.opacity = op
+                if (c.visualKeyframes.isNotEmpty()) {
+                    val rel = (snap.snap(snap.playhead) - c.start).coerceIn(0L, c.duration)
+                    val cur = effectiveTransformAt(snap, c, rel)
+                    upsertVisualKeyframe(snap, c, rel, VisualKeyframe(rel, cur.posX, cur.posY, cur.scale, cur.rotation, op))
+                }
+            }
+        }
+    }
+
+    data class EvaluatedTransform(
+        val posX: Double,
+        val posY: Double,
+        val scale: Double,
+        val rotation: Double,
+        val opacity: Double,
+    )
+
+    fun effectiveTransformAt(snap: ProjectSnapshot, c: ClipRecord, relTimeTicks: Long): EvaluatedTransform {
+        val defX = c.posX ?: (snap.width / 2.0)
+        val defY = c.posY ?: (snap.height / 2.0)
+        val kfs = c.visualKeyframes
+        if (kfs.isEmpty()) {
+            return EvaluatedTransform(defX, defY, c.scale, c.rotation, c.opacity.coerceIn(0.0, 1.0))
+        }
+        if (kfs.size == 1 || relTimeTicks <= kfs.first().timeOffsetTicks) {
+            val k = kfs.first()
+            return EvaluatedTransform(k.posX, k.posY, k.scale, k.rotation, k.opacity.coerceIn(0.0, 1.0))
+        }
+        val last = kfs.last()
+        if (relTimeTicks >= last.timeOffsetTicks) {
+            return EvaluatedTransform(last.posX, last.posY, last.scale, last.rotation, last.opacity.coerceIn(0.0, 1.0))
+        }
+        for (i in 0 until kfs.lastIndex) {
+            val k0 = kfs[i]
+            val k1 = kfs[i + 1]
+            if (relTimeTicks in k0.timeOffsetTicks..k1.timeOffsetTicks) {
+                val span = (k1.timeOffsetTicks - k0.timeOffsetTicks).coerceAtLeast(1L)
+                val t = ((relTimeTicks - k0.timeOffsetTicks).toDouble() / span.toDouble()).coerceIn(0.0, 1.0)
+                // Smoothstep easing for natural keyframed motion
+                val s = t * t * (3.0 - 2.0 * t)
+                return EvaluatedTransform(
+                    posX = k0.posX + (k1.posX - k0.posX) * s,
+                    posY = k0.posY + (k1.posY - k0.posY) * s,
+                    scale = (k0.scale + (k1.scale - k0.scale) * s).coerceIn(0.1, 10.0),
+                    rotation = k0.rotation + (k1.rotation - k0.rotation) * s,
+                    opacity = (k0.opacity + (k1.opacity - k0.opacity) * s).coerceIn(0.0, 1.0),
+                )
+            }
+        }
+        return EvaluatedTransform(defX, defY, c.scale, c.rotation, c.opacity.coerceIn(0.0, 1.0))
+    }
+
+    fun effectiveVisualOpacityAt(baseOpacity: Double, kfs: List<VisualKeyframe>, relTimeTicks: Long): Double {
+        if (kfs.isEmpty()) return baseOpacity.coerceIn(0.0, 1.0)
+        if (kfs.size == 1 || relTimeTicks <= kfs.first().timeOffsetTicks) return kfs.first().opacity.coerceIn(0.0, 1.0)
+        val last = kfs.last()
+        if (relTimeTicks >= last.timeOffsetTicks) return last.opacity.coerceIn(0.0, 1.0)
+        for (i in 0 until kfs.lastIndex) {
+            val k0 = kfs[i]
+            val k1 = kfs[i + 1]
+            if (relTimeTicks in k0.timeOffsetTicks..k1.timeOffsetTicks) {
+                val span = (k1.timeOffsetTicks - k0.timeOffsetTicks).coerceAtLeast(1L)
+                val t = ((relTimeTicks - k0.timeOffsetTicks).toDouble() / span.toDouble()).coerceIn(0.0, 1.0)
+                val s = t * t * (3.0 - 2.0 * t)
+                return (k0.opacity + (k1.opacity - k0.opacity) * s).coerceIn(0.0, 1.0)
+            }
+        }
+        return baseOpacity.coerceIn(0.0, 1.0)
+    }
+
+    private fun upsertVisualKeyframe(snap: ProjectSnapshot, c: ClipRecord, rel: Long, kf: VisualKeyframe) {
+        val tol = max(snap.frameDuration() * 2, (TPS * 0.08).toLong())
+        val idx = c.visualKeyframes.indexOfFirst { abs(it.timeOffsetTicks - rel) <= tol }
+        if (idx >= 0) {
+            c.visualKeyframes[idx] = kf.copy(timeOffsetTicks = c.visualKeyframes[idx].timeOffsetTicks)
+        } else {
+            c.visualKeyframes.add(kf.copy(timeOffsetTicks = rel))
+            c.visualKeyframes.sortBy { it.timeOffsetTicks }
+        }
+    }
+
+    fun toggleVisualKeyframe(store: ProjectStore, clipId: Long, timeTicks: Long) {
+        val loc = findClipOrThrow(store.snapshot, clipId)
+        if (loc.clip.kind == ClipKind.AUDIO || loc.clip.kind == ClipKind.MISSING) {
+            throw MobileException("Visual keyframes apply to video, photo, or text clips.")
+        }
+        store.recordEdit("Keyframe") { snap ->
+            val c = findClipOrThrow(snap, clipId).clip
+            val rel = (snap.snap(timeTicks) - c.start).coerceIn(0L, c.duration)
+            val tol = max(snap.frameDuration() * 2, (TPS * 0.08).toLong())
+            val existingIdx = c.visualKeyframes.indexOfFirst { abs(it.timeOffsetTicks - rel) <= tol }
+            if (existingIdx >= 0) {
+                val removing = c.visualKeyframes.removeAt(existingIdx)
+                if (c.visualKeyframes.isEmpty()) {
+                    c.posX = removing.posX
+                    c.posY = removing.posY
+                    c.scale = removing.scale
+                    c.rotation = removing.rotation
+                    c.opacity = removing.opacity
+                }
+            } else {
+                val cur = effectiveTransformAt(snap, c, rel)
+                c.visualKeyframes.add(VisualKeyframe(rel, cur.posX, cur.posY, cur.scale, cur.rotation, cur.opacity))
+                c.visualKeyframes.sortBy { it.timeOffsetTicks }
+            }
+        }
+    }
+
+    fun clearVisualKeyframes(store: ProjectStore, clipId: Long) {
+        store.recordEdit("Clear keyframes") { snap ->
+            val c = findClipOrThrow(snap, clipId).clip
+            val rel = (snap.snap(snap.playhead) - c.start).coerceIn(0L, c.duration)
+            val cur = effectiveTransformAt(snap, c, rel)
+            c.posX = cur.posX
+            c.posY = cur.posY
+            c.scale = cur.scale
+            c.rotation = cur.rotation
+            c.opacity = cur.opacity
+            c.visualKeyframes.clear()
+        }
+    }
+
+    fun setMask(store: ProjectStore, clipId: Long, mask: MaskSettings, merge: Boolean, all: Boolean) {
+        val clean = MaskSettings(
+            shape = mask.shape,
+            centerX = mask.centerX.coerceIn(0.0, 1.0),
+            centerY = mask.centerY.coerceIn(0.0, 1.0),
+            scaleX = mask.scaleX.coerceIn(0.04, 2.0),
+            scaleY = mask.scaleY.coerceIn(0.04, 2.0),
+            rotation = mask.rotation,
+            feather = mask.feather.coerceIn(0.0, 1.0),
+            cornerRadius = mask.cornerRadius.coerceIn(0.0, 1.0),
+            invert = mask.invert,
+        )
+        val mk = if (merge && !all) "mask:$clipId:${clean.shape.name}" else null
+        store.recordEdit("Mask", mk) { snap ->
+            if (all) {
+                for (lane in snap.videoLanes) {
+                    for (c in lane.clips) {
+                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO) c.mask = clean.copy()
+                    }
+                }
+            } else {
+                findClipOrThrow(snap, clipId).clip.mask = clean.copy()
+            }
+        }
+    }
+
+    fun setBlendMode(store: ProjectStore, clipId: Long, mode: BlendModeKind, all: Boolean) {
+        store.recordEdit("Blend mode") { snap ->
+            if (all) {
+                for (lane in snap.videoLanes) {
+                    for (c in lane.clips) {
+                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO) c.blendMode = mode
+                    }
+                }
+            } else {
+                findClipOrThrow(snap, clipId).clip.blendMode = mode
+            }
+        }
+    }
+
+    fun setChromaKey(store: ProjectStore, clipId: Long, ck: ChromaKeySettings, merge: Boolean, all: Boolean) {
+        val clean = ChromaKeySettings(
+            enabled = ck.enabled,
+            keyColor = ck.keyColor,
+            similarity = ck.similarity.coerceIn(0.01, 1.0),
+            smoothness = ck.smoothness.coerceIn(0.0, 1.0),
+            spill = ck.spill.coerceIn(0.0, 1.0),
+        )
+        val mk = if (merge && !all) "ck:$clipId" else null
+        store.recordEdit("Chroma key", mk) { snap ->
+            if (all) {
+                for (lane in snap.videoLanes) {
+                    for (c in lane.clips) {
+                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO) c.chromaKey = clean.copy()
+                    }
+                }
+            } else {
+                findClipOrThrow(snap, clipId).clip.chromaKey = clean.copy()
             }
         }
     }
@@ -572,6 +1017,95 @@ object TimelineEdits {
         store.recordEdit(if (horizontal) "Mirror" else "Flip") { snap ->
             val c = findClipOrThrow(snap, clipId).clip
             if (horizontal) c.mirrored = on else c.flipped = on
+        }
+    }
+
+    fun setAdjust(store: ProjectStore, clipId: Long, adjust: AdjustSettings, merge: Boolean, all: Boolean) {
+        val clean = AdjustSettings(
+            brightness = adjust.brightness.coerceIn(-100.0, 100.0),
+            contrast = adjust.contrast.coerceIn(-100.0, 100.0),
+            saturation = adjust.saturation.coerceIn(-100.0, 100.0),
+            highlights = adjust.highlights.coerceIn(-100.0, 100.0),
+            shadows = adjust.shadows.coerceIn(-100.0, 100.0),
+            temperature = adjust.temperature.coerceIn(-100.0, 100.0),
+            tint = adjust.tint.coerceIn(-100.0, 100.0),
+            sharpen = adjust.sharpen.coerceIn(0.0, 100.0),
+            vignette = adjust.vignette.coerceIn(0.0, 100.0),
+            fade = adjust.fade.coerceIn(0.0, 100.0),
+            grain = adjust.grain.coerceIn(0.0, 100.0),
+        )
+        val mk = if (merge && !all) "adj:$clipId" else null
+        store.recordEdit("Adjust", mk) { snap ->
+            if (all) {
+                for (lane in snap.videoLanes) {
+                    for (c in lane.clips) {
+                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO) c.adjust = clean.copy()
+                    }
+                }
+            } else {
+                findClipOrThrow(snap, clipId).clip.adjust = clean.copy()
+            }
+        }
+    }
+
+    fun setCrop(store: ProjectStore, clipId: Long, crop: CropRect, merge: Boolean) {
+        val l = crop.left.coerceIn(0.0, 0.95)
+        val t = crop.top.coerceIn(0.0, 0.95)
+        val r = crop.right.coerceIn(l + 0.05, 1.0)
+        val b = crop.bottom.coerceIn(t + 0.05, 1.0)
+        val mk = if (merge) "crop:$clipId" else null
+        store.recordEdit("Crop", mk) { snap ->
+            val c = findClipOrThrow(snap, clipId).clip
+            c.cropLeft = l
+            c.cropTop = t
+            c.cropRight = r
+            c.cropBottom = b
+        }
+    }
+
+    fun setCanvasBg(store: ProjectStore, bg: CanvasBgSettings, merge: Boolean) {
+        val mk = if (merge) "canvas_bg" else null
+        store.recordEdit("Canvas background", mk) { snap ->
+            snap.canvasBg = bg.copy(blur = bg.blur.coerceIn(0.05, 1.0))
+        }
+    }
+
+    fun setClipAnimation(
+        store: ProjectStore,
+        clipId: Long,
+        isIn: Boolean,
+        animId: String,
+        durationTicks: Long,
+        merge: Boolean,
+        all: Boolean,
+    ) {
+        if (animId.isNotEmpty() && PresetsCatalog.findClipAnimation(animId) == null) {
+            throw MobileException("Unknown animation $animId.")
+        }
+        val mk = if (merge && !all) "anim:$clipId:$isIn:$animId" else null
+        store.recordEdit("Animation", mk) { snap ->
+            val targetKind = findClipOrThrow(snap, clipId).clip.kind
+            fun applyTo(c: ClipRecord) {
+                val dur = if (animId.isEmpty()) (0.5 * TPS).toLong() else durationTicks.coerceIn(snap.frameDuration(), c.duration.coerceAtLeast(snap.frameDuration()))
+                if (isIn) {
+                    c.animIn = animId
+                    c.animInDuration = dur
+                } else {
+                    c.animOut = animId
+                    c.animOutDuration = dur
+                }
+            }
+            if (all) {
+                for (lane in snap.videoLanes) {
+                    for (c in lane.clips) {
+                        val sameGroup = (targetKind == ClipKind.TEXT && c.kind == ClipKind.TEXT) ||
+                            (targetKind != ClipKind.TEXT && c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO)
+                        if (sameGroup) applyTo(c)
+                    }
+                }
+            } else {
+                applyTo(findClipOrThrow(snap, clipId).clip)
+            }
         }
     }
 
@@ -585,7 +1119,11 @@ object TimelineEdits {
             val item = snap.items[c.itemId]
             val finiteMedia = (c.kind == ClipKind.VIDEO || c.kind == ClipKind.AUDIO) && (item?.durationTicks ?: 0L) > 0L
             val mediaTicks = item?.durationTicks ?: 0L
-            val spd = abs(c.speed).coerceAtLeast(MIN_SPEED)
+            val spd = if (c.speedCurve.size >= 2) {
+                (1.0 / SpeedCurveMath.unitTimeIntegral(c.speedCurve)).coerceIn(MIN_SPEED, MAX_SPEED)
+            } else {
+                abs(c.speed).coerceAtLeast(MIN_SPEED)
+            }
 
             if (head) {
                 var d = snap.snapNearest(delta)
@@ -849,13 +1387,15 @@ object TimelineEdits {
         val snap = store.snapshot
         val c = findClipOrThrow(snap, clipId).clip
         val (baseW, baseH) = baseClipBox(snap, c)
+        val rel = (snap.snap(snap.playhead) - c.start).coerceIn(0L, c.duration)
+        val eff = effectiveTransformAt(snap, c, rel)
         return Placement(
-            x = c.posX ?: (snap.width / 2.0),
-            y = c.posY ?: (snap.height / 2.0),
+            x = eff.posX,
+            y = eff.posY,
             width = baseW,
             height = baseH,
-            scale = c.scale,
-            rotation = c.rotation,
+            scale = eff.scale,
+            rotation = eff.rotation,
         )
     }
 
@@ -863,10 +1403,16 @@ object TimelineEdits {
         val mk = if (merge) "pos:$clipId" else null
         store.recordEdit("Placement", mk) { snap ->
             val c = findClipOrThrow(snap, clipId).clip
+            val sc = scale.coerceIn(0.1, 10.0)
             c.posX = x
             c.posY = y
-            c.scale = scale.coerceIn(0.1, 10.0)
+            c.scale = sc
             c.rotation = rotation
+            if (c.visualKeyframes.isNotEmpty()) {
+                val rel = (snap.snap(snap.playhead) - c.start).coerceIn(0L, c.duration)
+                val cur = effectiveTransformAt(snap, c, rel)
+                upsertVisualKeyframe(snap, c, rel, VisualKeyframe(rel, x, y, sc, rotation, cur.opacity))
+            }
         }
     }
 
@@ -885,6 +1431,10 @@ object TimelineEdits {
                 for (c in lane.clips) {
                     c.posX = c.posX?.let { it * sx }
                     c.posY = c.posY?.let { it * sy }
+                    for (ki in c.visualKeyframes.indices) {
+                        val kf = c.visualKeyframes[ki]
+                        c.visualKeyframes[ki] = kf.copy(posX = kf.posX * sx, posY = kf.posY * sy)
+                    }
                 }
             }
         }
@@ -898,10 +1448,12 @@ object TimelineEdits {
             return tw.toDouble().coerceAtLeast(40.0) to th.toDouble().coerceAtLeast(40.0)
         }
         val item = snap.items[c.itemId]
-        val iw = (item?.width ?: 0).takeIf { it > 0 } ?: snap.width
-        val ih = (item?.height ?: 0).takeIf { it > 0 } ?: snap.height
-        val fit = min(snap.width.toDouble() / iw.toDouble(), snap.height.toDouble() / ih.toDouble())
-        return (iw * fit) to (ih * fit)
+        val iw = ((item?.width ?: 0).takeIf { it > 0 } ?: snap.width).toDouble()
+        val ih = ((item?.height ?: 0).takeIf { it > 0 } ?: snap.height).toDouble()
+        val cw = iw * (c.cropRight - c.cropLeft).coerceIn(0.05, 1.0)
+        val ch = ih * (c.cropBottom - c.cropTop).coerceIn(0.05, 1.0)
+        val fit = min(snap.width.toDouble() / cw, snap.height.toDouble() / ch)
+        return (cw * fit) to (ch * fit)
     }
 
     fun findClipOrThrow(snap: ProjectSnapshot, clipId: Long): ClipLocation {

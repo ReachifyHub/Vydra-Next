@@ -68,6 +68,12 @@ import boostlyte.vydra.ui.glyph
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
+import boostlyte.vydra.core.TPS
+import boostlyte.vydra.core.TimelineEdits
+import boostlyte.vydra.ui.Glyphs
+import boostlyte.vydra.ui.SelectChip
+import kotlin.math.abs
+
 /** The open tool's panel. */
 @Composable
 fun EditorPanel(ed: EditorController, panel: Panel, modifier: Modifier = Modifier) {
@@ -75,11 +81,21 @@ fun EditorPanel(ed: EditorController, panel: Panel, modifier: Modifier = Modifie
     val close = { ed.panel = null }
     when (panel) {
         Panel.Speed -> clip?.let { SpeedPanel(ed, it, close, modifier) }
+        Panel.SpeedCurve -> clip?.let { SpeedCurvePanel(ed, it, close, modifier) }
         Panel.Volume -> clip?.let { VolumePanel(ed, it, close, modifier) }
         Panel.Fade -> clip?.let { FadePanel(ed, it, close, modifier) }
+        Panel.Denoise -> clip?.let { DenoisePanel(ed, it, close, modifier) }
         Panel.Opacity -> clip?.let { OpacityPanel(ed, it, close, modifier) }
         Panel.Filters -> clip?.let { LookPanel(ed, it, filters = true, close, modifier) }
         Panel.Effects -> clip?.let { LookPanel(ed, it, filters = false, close, modifier) }
+        Panel.Adjust -> clip?.let { AdjustPanel(ed, it, close, modifier) }
+        Panel.Crop -> clip?.let { CropPanel(ed, it, close, modifier) }
+        Panel.Canvas -> CanvasPanel(ed, close, modifier)
+        Panel.Animation -> clip?.let { AnimationPanel(ed, it, close, modifier) }
+        Panel.Keyframes -> clip?.let { KeyframesPanel(ed, it, close, modifier) }
+        Panel.Mask -> clip?.let { MaskPanel(ed, it, close, modifier) }
+        Panel.Blend -> clip?.let { BlendPanel(ed, it, close, modifier) }
+        Panel.ChromaKey -> clip?.let { ChromaKeyPanel(ed, it, close, modifier) }
         is Panel.Transitions -> TransitionPanel(ed, panel, close, modifier)
         Panel.AspectRatio -> AspectPanel(ed, close, modifier)
         Panel.TextStyle -> clip?.let { TextStylePanel(ed, it, close, modifier) }
@@ -90,7 +106,7 @@ fun EditorPanel(ed: EditorController, panel: Panel, modifier: Modifier = Modifie
         is Panel.TextInput -> {}
     }
     // a panel whose clip went away closes
-    val standalone = panel is Panel.Transitions || panel == Panel.AspectRatio || panel == Panel.Voiceover || panel is Panel.TextInput || panel == Panel.Captions || panel == Panel.AutoAssemble || panel is Panel.Speech
+    val standalone = panel is Panel.Transitions || panel == Panel.AspectRatio || panel == Panel.Canvas || panel == Panel.Voiceover || panel is Panel.TextInput || panel == Panel.Captions || panel == Panel.AutoAssemble || panel is Panel.Speech
     if (clip == null && !standalone) {
         LaunchedEffect(Unit) { ed.panel = null }
     }
@@ -145,18 +161,35 @@ private fun SpeedPanel(ed: EditorController, c: ClipInfo, close: () -> Unit, mod
 
 @Composable
 private fun VolumePanel(ed: EditorController, c: ClipInfo, close: () -> Unit, modifier: Modifier) {
-    var v by remember(c.id) { mutableDoubleStateOf(c.volume) }
+    val rel = (ed.playhead - c.start).coerceIn(0L, c.duration)
+    val tol = maxOf(ed.frameTicks * 2, (TPS * 0.08).toLong())
+    val hasKfAtPlayhead = c.volumeKeyframes.any { abs(it.timeOffsetTicks - rel) <= tol }
+    val insideClip = ed.playhead >= c.start && ed.playhead <= c.start + c.duration
+    val effectiveVol = TimelineEdits.effectiveVolumeAt(c.volume, c.volumeKeyframes, rel)
+    var v by remember(c.id, ed.playhead, c.volumeKeyframes.size) { mutableDoubleStateOf(effectiveVol) }
     ToolPanel(
         "Volume", close, modifier, tag = "volume_panel",
         actions = {
+            if (c.volumeKeyframes.isNotEmpty()) {
+                PanelAction(LucideIcons.ChevronLeft.glyph(), "Previous keyframe", { ed.jumpVolumeKeyframe(next = false) }, tag = "volume_kf_prev_button")
+                PanelAction(LucideIcons.ChevronRight.glyph(), "Next keyframe", { ed.jumpVolumeKeyframe(next = true) }, tag = "volume_kf_next_button")
+            }
+            PanelAction(
+                Glyphs.keyframe(filled = hasKfAtPlayhead),
+                if (hasKfAtPlayhead) "Remove volume keyframe" else "Add volume keyframe",
+                { ed.toggleVolumeKeyframe() },
+                enabled = insideClip && !c.muted,
+                tag = "volume_keyframe_toggle_button",
+            )
             PanelAction(
                 (if (c.muted) LucideIcons.VolumeX else LucideIcons.Volume2).glyph(),
                 if (c.muted) "Unmute" else "Mute",
                 { ed.setMuted(!c.muted) },
+                tag = "volume_mute_button",
             )
         },
     ) {
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
         Text("${Math.round(v * 100)}%", style = FcType.Value, color = Fc.Secondary, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth().padding(horizontal = FcSize.PanelPadding))
         Spacer(Modifier.height(4.5.dp))
         FcSlider(
@@ -168,7 +201,18 @@ private fun VolumePanel(ed: EditorController, c: ClipInfo, close: () -> Unit, mo
             tag = "volume_slider",
             modifier = Modifier.padding(horizontal = FcSize.PanelPadding - 10.dp),
         )
-        Spacer(Modifier.height(21.dp))
+        if (c.volumeKeyframes.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = FcSize.PanelPadding, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("${c.volumeKeyframes.size} volume keyframe${if (c.volumeKeyframes.size == 1) "" else "s"}", style = FcType.Caption, color = Fc.Detail)
+                SelectChip("Clear keyframes", selected = false, onClick = { ed.clearVolumeKeyframes() }, tag = "volume_kf_clear_button")
+            }
+        } else {
+            Spacer(Modifier.height(16.dp))
+        }
     }
 }
 
@@ -205,10 +249,22 @@ private fun FadePanel(ed: EditorController, c: ClipInfo, close: () -> Unit, modi
 
 @Composable
 private fun OpacityPanel(ed: EditorController, c: ClipInfo, close: () -> Unit, modifier: Modifier) {
-    var v by remember(c.id) { mutableDoubleStateOf(c.opacity) }
+    val rel = (ed.playhead - c.start).coerceIn(0L, c.duration)
+    val tol = maxOf(ed.frameTicks * 2, (TPS * 0.08).toLong())
+    val hasKf = c.visualKeyframes.any { abs(it.timeOffsetTicks - rel) <= tol }
+    val insideClip = ed.playhead >= c.start && ed.playhead <= c.start + c.duration
+    val effOpacity = TimelineEdits.effectiveVisualOpacityAt(c.opacity, c.visualKeyframes, rel)
+    var v by remember(c.id, ed.playhead, c.visualKeyframes.size) { mutableDoubleStateOf(effOpacity) }
     ToolPanel(
         "Opacity", close, modifier, tag = "opacity_panel",
         actions = {
+            PanelAction(
+                Glyphs.keyframe(filled = hasKf),
+                if (hasKf) "Remove keyframe" else "Add keyframe",
+                { ed.toggleVisualKeyframe() },
+                enabled = insideClip,
+                tag = "opacity_keyframe_toggle",
+            )
             PanelAction(LucideIcons.CopyCheck.glyph(), "Apply to all", { ed.setOpacity(v, all = true) }, tag = "opacity_apply_to_all")
             PanelAction(LucideIcons.Undo2.glyph(), "Revert", { v = 1.0; ed.setOpacity(1.0) })
         },

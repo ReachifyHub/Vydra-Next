@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,9 +41,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -50,6 +56,7 @@ import boostlyte.vydra.cloud.CatalogVoice
 import boostlyte.vydra.cloud.SupabaseService
 import boostlyte.vydra.cloud.VoiceCatalogResult
 import boostlyte.vydra.cloud.VoicePreviewResult
+import boostlyte.vydra.core.CaptionAnimStyle
 import boostlyte.vydra.core.CaptionLook
 import boostlyte.vydra.core.CaptionPosition
 import boostlyte.vydra.core.SpeechSettings
@@ -191,6 +198,71 @@ fun CaptionsPanel(ed: EditorController, close: () -> Unit, modifier: Modifier = 
                     look = v
                     ed.setCaptionLook(v, merge = false)
                 }, tag = "captions_box_chip")
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("Animation", style = FcType.Label, color = Fc.Secondary, modifier = pad)
+            Spacer(Modifier.height(8.dp))
+            ChipRow {
+                for ((style, name) in listOf(
+                    CaptionAnimStyle.NONE to "Classic",
+                    CaptionAnimStyle.WORD_HIGHLIGHT to "Highlight",
+                    CaptionAnimStyle.WORD_POP to "Pop",
+                    CaptionAnimStyle.KARAOKE_BOX to "Word box",
+                    CaptionAnimStyle.FADE_UP to "Fade up",
+                    CaptionAnimStyle.TYPEWRITER to "Reveal",
+                )) {
+                    SelectChip(
+                        label = name,
+                        selected = l.style == style,
+                        onClick = {
+                            val v = l.copy(style = style)
+                            look = v
+                            ed.setCaptionLook(v, merge = false)
+                        },
+                        tag = "captions_style_${style.name.lowercase()}",
+                    )
+                }
+            }
+            if (l.style != CaptionAnimStyle.NONE) {
+                Spacer(Modifier.height(10.dp))
+                Text("Highlight color", style = FcType.Caption, color = Fc.Secondary, modifier = pad)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = FcSize.PanelPadding),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for ((name, col) in listOf(
+                        "yellow" to 0xFFFFD60Au,
+                        "orange" to 0xFFFD6C32u,
+                        "cyan" to 0xFF38BDF8u,
+                        "lime" to 0xFF4ADE80u,
+                        "rose" to 0xFFFB7185u,
+                        "white" to 0xFFFFFFFFu,
+                    )) {
+                        val isSelected = l.highlightColor == col
+                        Box(
+                            Modifier
+                                .size(48.dp)
+                                .padding(7.dp)
+                                .clip(CircleShape)
+                                .background(Color(col.toInt()))
+                                .border(if (isSelected) 2.5.dp else 1.dp, if (isSelected) Color.White else Fc.Divider, CircleShape)
+                                .clickable(role = Role.RadioButton) {
+                                    val v = l.copy(highlightColor = col)
+                                    look = v
+                                    ed.setCaptionLook(v, merge = false)
+                                }
+                                .testTag("captions_highlight_$name")
+                                .semantics {
+                                    contentDescription = "Highlight $name"
+                                    this.selected = isSelected
+                                },
+                        )
+                    }
+                }
             }
             Spacer(Modifier.height(12.dp))
         }

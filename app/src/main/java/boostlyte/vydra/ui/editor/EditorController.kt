@@ -18,27 +18,36 @@ import boostlyte.vydra.cloud.TtsGenerateResult
 import boostlyte.vydra.cloud.UserProfile
 import boostlyte.vydra.cloud.VoiceCatalogResult
 import boostlyte.vydra.cloud.VoicePreviewResult
+import boostlyte.vydra.core.AdjustSettings
 import boostlyte.vydra.core.AutoAssemblePreview
 import boostlyte.vydra.core.AutoAssembleResult
+import boostlyte.vydra.core.BlendModeKind
+import boostlyte.vydra.core.CanvasBgSettings
 import boostlyte.vydra.core.CaptionInfo
 import boostlyte.vydra.core.CaptionLook
 import boostlyte.vydra.core.CaptionStatus
+import boostlyte.vydra.core.ChromaKeySettings
 import boostlyte.vydra.core.ClipInfo
 import boostlyte.vydra.core.ClipKind
+import boostlyte.vydra.core.CropRect
 import boostlyte.vydra.core.LaneKind
+import boostlyte.vydra.core.MaskSettings
 import boostlyte.vydra.core.MobileSession
 import boostlyte.vydra.core.Renderer
 import boostlyte.vydra.core.SessionStatus
 import boostlyte.vydra.core.SpeechAndCaptions
 import boostlyte.vydra.core.SpeechRuntime
 import boostlyte.vydra.core.SpeechSettings
+import boostlyte.vydra.core.SpeedCurvePoint
 import boostlyte.vydra.core.TextStyle
+import boostlyte.vydra.core.TimelineEdits
 import boostlyte.vydra.core.TimelineInfo
 import boostlyte.vydra.core.TransitionInfo
 import boostlyte.vydra.core.VideoProxyGenerator
 import boostlyte.vydra.engine.Engine
 import boostlyte.vydra.engine.ProjectEntry
 import boostlyte.vydra.engine.Projects
+import boostlyte.vydra.engine.toBitmap
 import boostlyte.vydra.engine.userMessage
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -54,11 +63,21 @@ import kotlinx.coroutines.withContext
 /** A tool's panel. */
 sealed interface Panel {
     data object Speed : Panel
+    data object SpeedCurve : Panel
     data object Volume : Panel
     data object Fade : Panel
     data object Opacity : Panel
     data object Filters : Panel
     data object Effects : Panel
+    data object Adjust : Panel
+    data object Crop : Panel
+    data object Canvas : Panel
+    data object Animation : Panel
+    data object Keyframes : Panel
+    data object Mask : Panel
+    data object Blend : Panel
+    data object ChromaKey : Panel
+    data object Denoise : Panel
     /** The transition between [from] and [to] (either empty at the ends). */
     data class Transitions(val from: ULong?, val to: ULong?) : Panel
     /** Typing text: a new clip ([clip] empty), editing one, or a caption's words ([caption]). */
@@ -607,12 +626,18 @@ class EditorController(
         host.pick(kind) { uris -> if (uris.isNotEmpty()) importAndAdd(uris, audio = kind == PickKind.FilesAudio) }
     }
 
+    /** Add picture-in-picture overlay media on an overlay lane at the playhead. */
+    fun addOverlay(kind: PickKind) {
+        submenu = Submenu.None
+        host.pick(kind) { uris -> if (uris.isNotEmpty()) importAndAdd(uris, audio = false, overlay = true) }
+    }
+
     /** Add picked media; [first] is a new project's starting media, which can't be undone away. */
-    fun importAndAdd(uris: List<Uri>, audio: Boolean, first: Boolean = false) {
+    fun importAndAdd(uris: List<Uri>, audio: Boolean, first: Boolean = false, overlay: Boolean = false) {
         stop()
         proxyJob?.cancel()
         scope.launch {
-            busy = if (audio) "Importing audio…" else "Adding media…"
+            busy = if (audio) "Importing audio…" else if (overlay) "Adding overlay…" else "Adding media…"
             busyProgress = null
             try {
                 val paths = withContext(Dispatchers.IO) { uris.mapNotNull { u -> runCatching { projects.importUri(project, u).absolutePath }.getOrNull() } }
@@ -620,7 +645,11 @@ class EditorController(
                     host.tell("That file can't be added.")
                 } else {
                     engine.command {
-                        if (audio) addAudio(paths) else addMedia(paths)
+                        when {
+                            audio -> addAudio(paths)
+                            overlay -> addOverlay(paths)
+                            else -> addMedia(paths)
+                        }
                         if (first) forgetHistory()
                     }
                     if (paths.size < uris.size) host.tell("Some files couldn't be added.")
@@ -691,16 +720,75 @@ class EditorController(
     fun toggleFlip() = withSelected { c -> edit { setFlip(c.id, false, !c.flipped) } }
     fun addBlank() = edit { addBlank() }
 
+    fun switchTrack() = withSelected { c -> submenu = Submenu.None; edit { switchTrack(c.id) } }
+
     fun setSpeed(speed: Double, done: Boolean) = withSelected { c ->
         if (done) edit { setSpeed(c.id, speed) }
     }
 
+    fun setSpeedCurve(points: List<SpeedCurvePoint>, done: Boolean = true) = withSelected { c ->
+        if (done) edit { setSpeedCurve(c.id, points) } else quickEdit { setSpeedCurve(c.id, points) }
+    }
+
     fun setVolume(v: Double) = withSelected { c -> quickEdit { setVolume(c.id, v, true) } }
+    fun toggleVolumeKeyframe() = withSelected { c -> edit { toggleVolumeKeyframe(c.id, playhead) } }
+    fun clearVolumeKeyframes() = withSelected { c -> edit { clearVolumeKeyframes(c.id) } }
+    fun jumpVolumeKeyframe(next: Boolean) {
+        val c = selectedClip ?: return
+        if (c.volumeKeyframes.isEmpty()) return
+        val rel = (playhead - c.start).coerceIn(0L, c.duration)
+        val tol = (frameTicks * 2).coerceAtLeast(1L)
+        val target = if (next) {
+            c.volumeKeyframes.firstOrNull { it.timeOffsetTicks > rel + tol }
+                ?: c.volumeKeyframes.first()
+        } else {
+            c.volumeKeyframes.lastOrNull { it.timeOffsetTicks < rel - tol }
+                ?: c.volumeKeyframes.last()
+        }
+        seek(c.start + target.timeOffsetTicks, draft = false)
+    }
     fun setMuted(m: Boolean) = withSelected { c -> edit { setMuted(c.id, m) } }
     fun setFades(fadeIn: Long, fadeOut: Long) = withSelected { c -> edit { setFades(c.id, fadeIn, fadeOut) } }
+    fun setDenoise(amount: Double, merge: Boolean, all: Boolean = false) = withSelected { c -> quickEdit { setDenoise(c.id, amount, merge, all) } }
     fun setOpacity(v: Double, all: Boolean = false) = withSelected { c -> quickEdit { setOpacity(c.id, v, !all, all) } }
+    fun toggleVisualKeyframe() = withSelected { c -> edit { toggleVisualKeyframe(c.id, playhead) } }
+    fun clearVisualKeyframes() = withSelected { c -> edit { clearVisualKeyframes(c.id) } }
+    fun jumpVisualKeyframe(next: Boolean) {
+        val c = selectedClip ?: return
+        if (c.visualKeyframes.isEmpty()) return
+        val rel = (playhead - c.start).coerceIn(0L, c.duration)
+        val tol = (frameTicks * 2).coerceAtLeast(1L)
+        val target = if (next) {
+            c.visualKeyframes.firstOrNull { it.timeOffsetTicks > rel + tol }
+                ?: c.visualKeyframes.first()
+        } else {
+            c.visualKeyframes.lastOrNull { it.timeOffsetTicks < rel - tol }
+                ?: c.visualKeyframes.last()
+        }
+        seek(c.start + target.timeOffsetTicks, draft = false)
+    }
+    fun setMask(mask: MaskSettings, merge: Boolean, all: Boolean = false) = withSelected { c -> quickEdit { setMask(c.id, mask, merge, all) } }
+    fun setBlendMode(mode: BlendModeKind, all: Boolean = false) = withSelected { c -> edit { setBlendMode(c.id, mode, all) } }
+    fun setChromaKey(ck: ChromaKeySettings, merge: Boolean, all: Boolean = false) = withSelected { c -> quickEdit { setChromaKey(c.id, ck, merge, all) } }
+    suspend fun rawPreviewFrame(clipId: ULong, time: Long, maxSide: UInt = 320u): ImageBitmap? {
+        val r = renderer ?: return null
+        return withContext(engine.thumbnails) {
+            runCatching { r.rawClipPreview(clipId, time, maxSide).toBitmap()?.asImageBitmap() }.getOrNull()
+        }
+    }
+    suspend fun sampleClipColor(clipId: ULong, time: Long, normX: Double, normY: Double): UInt? {
+        val r = renderer ?: return null
+        return withContext(engine.thumbnails) {
+            runCatching { r.sampleClipColor(clipId, time, normX, normY) }.getOrNull()
+        }
+    }
     fun setFilter(id: String, amount: Double, merge: Boolean, all: Boolean = false) = withSelected { c -> quickEdit { setFilter(c.id, id, amount, merge, all) } }
     fun setEffect(id: String, amount: Double, merge: Boolean, all: Boolean = false) = withSelected { c -> quickEdit { setEffect(c.id, id, amount, merge, all) } }
+    fun setAdjust(adjust: AdjustSettings, merge: Boolean, all: Boolean = false) = withSelected { c -> quickEdit { setAdjust(c.id, adjust, merge, all) } }
+    fun setCrop(crop: CropRect, merge: Boolean) = withSelected { c -> quickEdit { setCrop(c.id, crop, merge) } }
+    fun setCanvasBg(bg: CanvasBgSettings, merge: Boolean) = quickEdit { setCanvasBg(bg, merge) }
+    fun setClipAnimation(isIn: Boolean, animId: String, durationTicks: Long, merge: Boolean, all: Boolean = false) =
+        withSelected { c -> quickEdit { setClipAnimation(c.id, isIn, animId, durationTicks, merge, all) } }
 
     /** Put a transition on a cut (none for a blank [preset]) and play it. */
     fun setTransition(from: ULong?, to: ULong?, preset: String, seconds: Double, all: Boolean = false) {

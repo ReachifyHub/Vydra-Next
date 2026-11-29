@@ -121,4 +121,16 @@ object Glyphs {
         val colors = listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red)
         drawCircle(androidx.compose.ui.graphics.Brush.sweepGradient(colors), u(9f), Offset(u(12f), u(12f)), style = Stroke(u(3.5f)))
     }
+
+    /** A keyframe diamond. */
+    fun keyframe(filled: Boolean) = Glyph.Drawn { c ->
+        val p = Path().apply {
+            moveTo(u(12f), u(4.5f))
+            lineTo(u(19.5f), u(12f))
+            lineTo(u(12f), u(19.5f))
+            lineTo(u(4.5f), u(12f))
+            close()
+        }
+        if (filled) drawPath(p, c) else drawPath(p, c, style = Stroke(width = u(1.8f), join = StrokeJoin.Round))
+    }
 }

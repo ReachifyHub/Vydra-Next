@@ -130,6 +130,14 @@ class MobileSession {
         TimelineEdits.addMedia(store, paths).map { it.toULong() }
     }
 
+    fun addOverlay(paths: List<String>): List<ULong> = synchronized(lock) {
+        TimelineEdits.addOverlay(store, paths).map { it.toULong() }
+    }
+
+    fun switchTrack(clip: ULong) = synchronized(lock) {
+        TimelineEdits.switchTrack(store, clip.toLong())
+    }
+
     fun addAudio(paths: List<String>): List<ULong> = synchronized(lock) {
         TimelineEdits.addAudio(store, paths).map { it.toULong() }
     }
@@ -217,6 +225,10 @@ class MobileSession {
         TimelineEdits.setSpeed(store, clip.toLong(), speed)
     }
 
+    fun setSpeedCurve(clip: ULong, points: List<SpeedCurvePoint>) = synchronized(lock) {
+        TimelineEdits.setSpeedCurve(store, clip.toLong(), points)
+    }
+
     fun freeze(clip: ULong): ULong = synchronized(lock) {
         TimelineEdits.freeze(store, clip.toLong()).toULong()
     }
@@ -225,12 +237,24 @@ class MobileSession {
         TimelineEdits.setVolume(store, clip.toLong(), volume, merge)
     }
 
+    fun toggleVolumeKeyframe(clip: ULong, timeTicks: Long) = synchronized(lock) {
+        TimelineEdits.toggleVolumeKeyframe(store, clip.toLong(), timeTicks)
+    }
+
+    fun clearVolumeKeyframes(clip: ULong) = synchronized(lock) {
+        TimelineEdits.clearVolumeKeyframes(store, clip.toLong())
+    }
+
     fun setMuted(clip: ULong, muted: Boolean) = synchronized(lock) {
         TimelineEdits.setMuted(store, clip.toLong(), muted)
     }
 
     fun setFades(clip: ULong, fadeIn: Long, fadeOut: Long) = synchronized(lock) {
         TimelineEdits.setFades(store, clip.toLong(), fadeIn, fadeOut)
+    }
+
+    fun setDenoise(clip: ULong, amount: Double, merge: Boolean, all: Boolean) = synchronized(lock) {
+        TimelineEdits.setDenoise(store, clip.toLong(), amount, merge, all)
     }
 
     fun extractAudio(clip: ULong): ULong = synchronized(lock) {
@@ -245,8 +269,44 @@ class MobileSession {
         TimelineEdits.setEffect(store, clip.toLong(), effect, amount, merge, all)
     }
 
+    fun setAdjust(clip: ULong, adjust: AdjustSettings, merge: Boolean, all: Boolean) = synchronized(lock) {
+        TimelineEdits.setAdjust(store, clip.toLong(), adjust, merge, all)
+    }
+
+    fun setCrop(clip: ULong, crop: CropRect, merge: Boolean) = synchronized(lock) {
+        TimelineEdits.setCrop(store, clip.toLong(), crop, merge)
+    }
+
+    fun setCanvasBg(bg: CanvasBgSettings, merge: Boolean) = synchronized(lock) {
+        TimelineEdits.setCanvasBg(store, bg, merge)
+    }
+
+    fun setClipAnimation(clip: ULong, isIn: Boolean, animId: String, durationTicks: Long, merge: Boolean, all: Boolean) = synchronized(lock) {
+        TimelineEdits.setClipAnimation(store, clip.toLong(), isIn, animId, durationTicks, merge, all)
+    }
+
     fun setOpacity(clip: ULong, opacity: Double, merge: Boolean, all: Boolean) = synchronized(lock) {
         TimelineEdits.setOpacity(store, clip.toLong(), opacity, merge, all)
+    }
+
+    fun toggleVisualKeyframe(clip: ULong, timeTicks: Long) = synchronized(lock) {
+        TimelineEdits.toggleVisualKeyframe(store, clip.toLong(), timeTicks)
+    }
+
+    fun clearVisualKeyframes(clip: ULong) = synchronized(lock) {
+        TimelineEdits.clearVisualKeyframes(store, clip.toLong())
+    }
+
+    fun setMask(clip: ULong, mask: MaskSettings, merge: Boolean, all: Boolean) = synchronized(lock) {
+        TimelineEdits.setMask(store, clip.toLong(), mask, merge, all)
+    }
+
+    fun setBlendMode(clip: ULong, mode: BlendModeKind, all: Boolean) = synchronized(lock) {
+        TimelineEdits.setBlendMode(store, clip.toLong(), mode, all)
+    }
+
+    fun setChromaKey(clip: ULong, ck: ChromaKeySettings, merge: Boolean, all: Boolean) = synchronized(lock) {
+        TimelineEdits.setChromaKey(store, clip.toLong(), ck, merge, all)
     }
 
     fun setFlip(clip: ULong, horizontal: Boolean, on: Boolean) = synchronized(lock) {

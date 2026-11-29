@@ -54,10 +54,34 @@ data class ClipRecord(
     var frameHold: Long? = null,
     var audioClipId: Long? = null,
     var motion: String = "",
+    var adjust: AdjustSettings = AdjustSettings(),
+    var cropLeft: Double = 0.0,
+    var cropTop: Double = 0.0,
+    var cropRight: Double = 1.0,
+    var cropBottom: Double = 1.0,
+    var animIn: String = "",
+    var animInDuration: Long = (0.5 * TPS).toLong(),
+    var animOut: String = "",
+    var animOutDuration: Long = (0.5 * TPS).toLong(),
+    var denoise: Double = 0.0,
+    val volumeKeyframes: MutableList<VolumeKeyframe> = mutableListOf(),
+    val visualKeyframes: MutableList<VisualKeyframe> = mutableListOf(),
+    val speedCurve: MutableList<SpeedCurvePoint> = mutableListOf(),
+    var mask: MaskSettings = MaskSettings(),
+    var blendMode: BlendModeKind = BlendModeKind.NORMAL,
+    var chromaKey: ChromaKeySettings = ChromaKeySettings(),
 ) {
     val end: Long get() = start + duration
 
-    fun copyDeep(): ClipRecord = copy(textStyle = textStyle?.copy())
+    fun copyDeep(): ClipRecord = copy(
+        textStyle = textStyle?.copy(),
+        adjust = adjust.copy(),
+        volumeKeyframes = volumeKeyframes.toMutableList(),
+        visualKeyframes = visualKeyframes.toMutableList(),
+        speedCurve = speedCurve.toMutableList(),
+        mask = mask.copy(),
+        chromaKey = chromaKey.copy(),
+    )
 }
 
 data class TransitionRecord(
@@ -140,6 +164,7 @@ data class ProjectSnapshot(
     val videoLanes: MutableList<VideoLaneRecord> = mutableListOf(),
     val audioLanes: MutableList<AudioLaneRecord> = mutableListOf(),
     var captionTrack: CaptionTrackRecord? = null,
+    var canvasBg: CanvasBgSettings = CanvasBgSettings(),
 ) {
     fun allocId(): Long = nextId++
 
@@ -179,6 +204,7 @@ data class ProjectSnapshot(
             selectedClip = selectedClip,
             selectedTransition = selectedTransition,
             captionTrack = captionTrack?.copyDeep(),
+            canvasBg = canvasBg.copy(),
         )
         out.items.putAll(items)
         out.videoLanes.addAll(videoLanes.map { it.copyDeep() })
@@ -332,6 +358,7 @@ class ProjectStore {
             hasTranscriptTimestamps = caps.isNotEmpty() && wordCount > 0,
             transcriptWordCount = wordCount,
             transcriptLanguage = transcript?.language.orEmpty(),
+            canvasBg = s.canvasBg,
         )
     }
 
@@ -382,6 +409,19 @@ class ProjectStore {
             voiceover = isAudioLane && name.startsWith(TimelineEdits.VOICEOVER_PREFIX),
             speech = isAudioLane && item?.speech != null,
             audioClip = if (!isAudioLane && hasAudio) c.audioClipId?.toULong() else null,
+            adjust = c.adjust,
+            crop = CropRect(c.cropLeft, c.cropTop, c.cropRight, c.cropBottom),
+            animIn = c.animIn,
+            animInDuration = c.animInDuration,
+            animOut = c.animOut,
+            animOutDuration = c.animOutDuration,
+            denoise = c.denoise,
+            volumeKeyframes = c.volumeKeyframes.toList(),
+            visualKeyframes = c.visualKeyframes.toList(),
+            speedCurve = c.speedCurve.toList(),
+            mask = c.mask,
+            blendMode = c.blendMode,
+            chromaKey = c.chromaKey,
         )
     }
 
@@ -503,7 +543,10 @@ class ProjectStore {
                     JSONObject()
                         .put("scale", ct.look.scale)
                         .put("position", ct.look.position.name)
-                        .put("background", ct.look.background),
+                        .put("background", ct.look.background)
+                        .put("style", ct.look.style.name)
+                        .put("highlightColor", ct.look.highlightColor.toLong())
+                        .put("textColor", ct.look.textColor.toLong()),
                 )
                 val jcaps = JSONArray()
                 for (c in ct.captions) {
@@ -518,6 +561,16 @@ class ProjectStore {
                 jct.put("captions", jcaps)
                 ct.transcript?.let { tr -> jct.put("transcript", serializeTranscript(tr)) }
                 j.put("captionTrack", jct)
+            }
+            if (s.canvasBg.mode != CanvasBgMode.BLACK || s.canvasBg.color != 0xFF000000u) {
+                j.put(
+                    "canvasBg",
+                    JSONObject()
+                        .put("mode", s.canvasBg.mode.name)
+                        .put("color", s.canvasBg.color.toLong())
+                        .put("color2", s.canvasBg.color2.toLong())
+                        .put("blur", s.canvasBg.blur),
+                )
             }
             return j
         }
@@ -631,6 +684,100 @@ class ProjectStore {
                 if (st.stroke != null) jst.put("stroke", st.stroke.toLong())
                 j.put("textStyle", jst)
             }
+            if (!c.adjust.isIdentity) {
+                val ja = JSONObject()
+                    .put("brightness", c.adjust.brightness)
+                    .put("contrast", c.adjust.contrast)
+                    .put("saturation", c.adjust.saturation)
+                    .put("highlights", c.adjust.highlights)
+                    .put("shadows", c.adjust.shadows)
+                    .put("temperature", c.adjust.temperature)
+                    .put("tint", c.adjust.tint)
+                    .put("sharpen", c.adjust.sharpen)
+                    .put("vignette", c.adjust.vignette)
+                    .put("fade", c.adjust.fade)
+                    .put("grain", c.adjust.grain)
+                j.put("adjust", ja)
+            }
+            if (c.cropLeft > 0.001 || c.cropTop > 0.001 || c.cropRight < 0.999 || c.cropBottom < 0.999) {
+                j.put(
+                    "crop",
+                    JSONObject()
+                        .put("left", c.cropLeft)
+                        .put("top", c.cropTop)
+                        .put("right", c.cropRight)
+                        .put("bottom", c.cropBottom),
+                )
+            }
+            if (c.animIn.isNotEmpty()) {
+                j.put("animIn", c.animIn)
+                j.put("animInDuration", c.animInDuration)
+            }
+            if (c.animOut.isNotEmpty()) {
+                j.put("animOut", c.animOut)
+                j.put("animOutDuration", c.animOutDuration)
+            }
+            if (c.denoise > 0.001) {
+                j.put("denoise", c.denoise)
+            }
+            if (c.volumeKeyframes.isNotEmpty()) {
+                val vkArr = JSONArray()
+                for (kf in c.volumeKeyframes) {
+                    vkArr.put(JSONObject().put("t", kf.timeOffsetTicks).put("v", kf.volume))
+                }
+                j.put("volumeKeyframes", vkArr)
+            }
+            if (c.visualKeyframes.isNotEmpty()) {
+                val vkfArr = JSONArray()
+                for (kf in c.visualKeyframes) {
+                    vkfArr.put(
+                        JSONObject()
+                            .put("t", kf.timeOffsetTicks)
+                            .put("x", kf.posX)
+                            .put("y", kf.posY)
+                            .put("s", kf.scale)
+                            .put("r", kf.rotation)
+                            .put("o", kf.opacity),
+                    )
+                }
+                j.put("visualKeyframes", vkfArr)
+            }
+            if (c.speedCurve.size >= 2) {
+                val scArr = JSONArray()
+                for (pt in c.speedCurve) {
+                    scArr.put(JSONObject().put("p", pt.pos).put("s", pt.speed))
+                }
+                j.put("speedCurve", scArr)
+            }
+            if (c.mask.shape != MaskShape.NONE) {
+                j.put(
+                    "mask",
+                    JSONObject()
+                        .put("shape", c.mask.shape.name)
+                        .put("cx", c.mask.centerX)
+                        .put("cy", c.mask.centerY)
+                        .put("sx", c.mask.scaleX)
+                        .put("sy", c.mask.scaleY)
+                        .put("rot", c.mask.rotation)
+                        .put("feather", c.mask.feather)
+                        .put("cr", c.mask.cornerRadius)
+                        .put("invert", c.mask.invert),
+                )
+            }
+            if (c.blendMode != BlendModeKind.NORMAL) {
+                j.put("blendMode", c.blendMode.name)
+            }
+            if (c.chromaKey.enabled) {
+                j.put(
+                    "chromaKey",
+                    JSONObject()
+                        .put("enabled", c.chromaKey.enabled)
+                        .put("color", c.chromaKey.keyColor.toLong())
+                        .put("sim", c.chromaKey.similarity)
+                        .put("smooth", c.chromaKey.smoothness)
+                        .put("spill", c.chromaKey.spill),
+                )
+            }
             return j
         }
 
@@ -646,6 +793,15 @@ class ProjectStore {
                 playhead = j.optLong("playhead", 0L),
                 selectedClip = if (j.has("selectedClip")) j.optLong("selectedClip") else null,
                 selectedTransition = if (j.has("selectedTransition")) j.optLong("selectedTransition") else null,
+                canvasBg = j.optJSONObject("canvasBg")?.let { jbg ->
+                    val mode = runCatching { CanvasBgMode.valueOf(jbg.optString("mode", "BLACK")) }.getOrDefault(CanvasBgMode.BLACK)
+                    CanvasBgSettings(
+                        mode = mode,
+                        color = jbg.optLong("color", 0xFF000000L).toUInt(),
+                        color2 = jbg.optLong("color2", 0xFF1A1A2EL).toUInt(),
+                        blur = jbg.optDouble("blur", 0.5).coerceIn(0.05, 1.0),
+                    )
+                } ?: CanvasBgSettings(),
             )
             val itemsArr = j.optJSONArray("items") ?: JSONArray()
             for (i in 0 until itemsArr.length()) {
@@ -709,10 +865,16 @@ class ProjectStore {
 
             j.optJSONObject("captionTrack")?.let { jct ->
                 val jl = jct.optJSONObject("look")
+                val capStyle = jl?.optString("style", "NONE")
+                    ?.let { name -> runCatching { CaptionAnimStyle.valueOf(name) }.getOrNull() }
+                    ?: CaptionAnimStyle.NONE
                 val look = CaptionLook(
                     scale = jl?.optDouble("scale", 1.0) ?: 1.0,
                     position = CaptionPosition.valueOf(jl?.optString("position", "BOTTOM") ?: "BOTTOM"),
                     background = jl?.optBoolean("background", false) ?: false,
+                    style = capStyle,
+                    highlightColor = jl?.optLong("highlightColor", 0xFFFFD60AL)?.toUInt() ?: 0xFFFFD60Au,
+                    textColor = jl?.optLong("textColor", 0xFFFFFFFFL)?.toUInt() ?: 0xFFFFFFFFu,
                 )
                 val caps = mutableListOf<CaptionRecord>()
                 val jcaps = jct.optJSONArray("captions") ?: JSONArray()
@@ -776,6 +938,99 @@ class ProjectStore {
                 frameHold = if (j.has("frameHold")) j.optLong("frameHold") else null,
                 audioClipId = if (j.has("audioClipId")) j.optLong("audioClipId") else null,
                 motion = j.optString("motion", ""),
+                adjust = j.optJSONObject("adjust")?.let { ja ->
+                    AdjustSettings(
+                        brightness = ja.optDouble("brightness", 0.0),
+                        contrast = ja.optDouble("contrast", 0.0),
+                        saturation = ja.optDouble("saturation", 0.0),
+                        highlights = ja.optDouble("highlights", 0.0),
+                        shadows = ja.optDouble("shadows", 0.0),
+                        temperature = ja.optDouble("temperature", 0.0),
+                        tint = ja.optDouble("tint", 0.0),
+                        sharpen = ja.optDouble("sharpen", 0.0),
+                        vignette = ja.optDouble("vignette", 0.0),
+                        fade = ja.optDouble("fade", 0.0),
+                        grain = ja.optDouble("grain", 0.0),
+                    )
+                } ?: AdjustSettings(),
+                cropLeft = j.optJSONObject("crop")?.optDouble("left", 0.0)?.coerceIn(0.0, 0.95) ?: 0.0,
+                cropTop = j.optJSONObject("crop")?.optDouble("top", 0.0)?.coerceIn(0.0, 0.95) ?: 0.0,
+                cropRight = j.optJSONObject("crop")?.optDouble("right", 1.0)?.coerceIn(0.05, 1.0) ?: 1.0,
+                cropBottom = j.optJSONObject("crop")?.optDouble("bottom", 1.0)?.coerceIn(0.05, 1.0) ?: 1.0,
+                animIn = j.optString("animIn", ""),
+                animInDuration = j.optLong("animInDuration", (0.5 * TPS).toLong()).coerceAtLeast(0L),
+                animOut = j.optString("animOut", ""),
+                animOutDuration = j.optLong("animOutDuration", (0.5 * TPS).toLong()).coerceAtLeast(0L),
+                denoise = j.optDouble("denoise", 0.0).coerceIn(0.0, 1.0),
+                volumeKeyframes = mutableListOf<VolumeKeyframe>().apply {
+                    val arr = j.optJSONArray("volumeKeyframes")
+                    if (arr != null) {
+                        for (k in 0 until arr.length()) {
+                            val jk = arr.optJSONObject(k) ?: continue
+                            add(VolumeKeyframe(jk.optLong("t", 0L).coerceAtLeast(0L), jk.optDouble("v", 1.0).coerceIn(0.0, 2.0)))
+                        }
+                        sortBy { it.timeOffsetTicks }
+                    }
+                },
+                visualKeyframes = mutableListOf<VisualKeyframe>().apply {
+                    val arr = j.optJSONArray("visualKeyframes")
+                    if (arr != null) {
+                        for (k in 0 until arr.length()) {
+                            val jk = arr.optJSONObject(k) ?: continue
+                            add(
+                                VisualKeyframe(
+                                    timeOffsetTicks = jk.optLong("t", 0L).coerceAtLeast(0L),
+                                    posX = jk.optDouble("x", 540.0),
+                                    posY = jk.optDouble("y", 960.0),
+                                    scale = jk.optDouble("s", 1.0).coerceIn(0.1, 10.0),
+                                    rotation = jk.optDouble("r", 0.0),
+                                    opacity = jk.optDouble("o", 1.0).coerceIn(0.0, 1.0),
+                                ),
+                            )
+                        }
+                        sortBy { it.timeOffsetTicks }
+                    }
+                },
+                speedCurve = mutableListOf<SpeedCurvePoint>().apply {
+                    val arr = j.optJSONArray("speedCurve")
+                    if (arr != null && arr.length() >= 2) {
+                        val pts = mutableListOf<SpeedCurvePoint>()
+                        for (k in 0 until arr.length()) {
+                            val jp = arr.optJSONObject(k) ?: continue
+                            pts.add(
+                                SpeedCurvePoint(
+                                    pos = jp.optDouble("p", 0.0).coerceIn(0.0, 1.0),
+                                    speed = jp.optDouble("s", 1.0).coerceIn(SpeedCurveMath.MIN_SPEED, SpeedCurveMath.MAX_SPEED),
+                                ),
+                            )
+                        }
+                        if (pts.size >= 2) addAll(SpeedCurveMath.normalize(pts))
+                    }
+                },
+                mask = j.optJSONObject("mask")?.let { jm ->
+                    val shape = runCatching { MaskShape.valueOf(jm.optString("shape", "NONE")) }.getOrDefault(MaskShape.NONE)
+                    MaskSettings(
+                        shape = shape,
+                        centerX = jm.optDouble("cx", 0.5).coerceIn(0.0, 1.0),
+                        centerY = jm.optDouble("cy", 0.5).coerceIn(0.0, 1.0),
+                        scaleX = jm.optDouble("sx", 0.7).coerceIn(0.04, 2.0),
+                        scaleY = jm.optDouble("sy", 0.7).coerceIn(0.04, 2.0),
+                        rotation = jm.optDouble("rot", 0.0),
+                        feather = jm.optDouble("feather", 0.1).coerceIn(0.0, 1.0),
+                        cornerRadius = jm.optDouble("cr", 0.15).coerceIn(0.0, 1.0),
+                        invert = jm.optBoolean("invert", false),
+                    )
+                } ?: MaskSettings(),
+                blendMode = runCatching { BlendModeKind.valueOf(j.optString("blendMode", "NORMAL")) }.getOrDefault(BlendModeKind.NORMAL),
+                chromaKey = j.optJSONObject("chromaKey")?.let { jc ->
+                    ChromaKeySettings(
+                        enabled = jc.optBoolean("enabled", false),
+                        keyColor = jc.optLong("color", 0xFF00D040L).toUInt(),
+                        similarity = jc.optDouble("sim", 0.35).coerceIn(0.01, 1.0),
+                        smoothness = jc.optDouble("smooth", 0.15).coerceIn(0.0, 1.0),
+                        spill = jc.optDouble("spill", 0.35).coerceIn(0.0, 1.0),
+                    )
+                } ?: ChromaKeySettings(),
             )
         }
     }

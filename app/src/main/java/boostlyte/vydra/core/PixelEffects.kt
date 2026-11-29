@@ -1,10 +1,13 @@
 package boostlyte.vydra.core
 
 import android.graphics.Bitmap
+import android.graphics.BlendMode
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -13,6 +16,7 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Build
 import java.nio.ByteBuffer
 import kotlin.math.PI
 import kotlin.math.abs
@@ -98,6 +102,369 @@ object PixelEffects {
 
         if (recycleInput && src !== out) src.recycle()
         return out
+    }
+
+    fun applyAdjust(src: Bitmap, adj: AdjustSettings, recycleInput: Boolean = false): Bitmap {
+        if (adj.isIdentity) return src
+        val w = src.width
+        val h = src.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+
+        val cm = ColorMatrix()
+        val sat = (1.0 + adj.saturation.coerceIn(-100.0, 100.0) / 100.0).toFloat().coerceIn(0f, 2.5f)
+        cm.setSaturation(sat)
+
+        val bright = (adj.brightness.coerceIn(-100.0, 100.0) / 100.0 * 75.0).toFloat()
+        val cFactor = (1.0 + adj.contrast.coerceIn(-100.0, 100.0) / 100.0 * 0.85).toFloat().coerceIn(0.15f, 2.3f)
+        val temp = (adj.temperature.coerceIn(-100.0, 100.0) / 100.0 * 32.0).toFloat()
+        val tint = (adj.tint.coerceIn(-100.0, 100.0) / 100.0 * 24.0).toFloat()
+        val fadeOffset = (adj.fade.coerceIn(0.0, 100.0) / 100.0 * 44.0).toFloat()
+        val transBase = 128f * (1f - cFactor) + bright + fadeOffset
+
+        val tone = ColorMatrix(
+            floatArrayOf(
+                cFactor, 0f, 0f, 0f, transBase + temp,
+                0f, cFactor, 0f, 0f, transBase - tint,
+                0f, 0f, cFactor, 0f, transBase - temp,
+                0f, 0f, 0f, 1f, 0f,
+            )
+        )
+        cm.postConcat(tone)
+
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(cm)
+        }
+        canvas.drawBitmap(src, 0f, 0f, paint)
+
+        // Highlights / shadows pass via quantized luminance LUT
+        if (abs(adj.highlights) >= 0.5 || abs(adj.shadows) >= 0.5) {
+            val shAmt = (adj.shadows.coerceIn(-100.0, 100.0) / 100.0).toFloat() * 80f
+            val hiAmt = (adj.highlights.coerceIn(-100.0, 100.0) / 100.0).toFloat() * 80f
+            val deltaLut = IntArray(256) { luma ->
+                val u = luma / 255f
+                val sw = (1f - u) * (1f - u)
+                val hw = u * u
+                (shAmt * sw + hiAmt * hw).roundToInt()
+            }
+            val pixels = IntArray(w * h)
+            out.getPixels(pixels, 0, w, 0, 0, w, h)
+            for (i in pixels.indices) {
+                val px = pixels[i]
+                val a = px and 0xFF000000.toInt()
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                val luma = ((r * 77 + g * 150 + b * 29) ushr 8).coerceIn(0, 255)
+                val d = deltaLut[luma]
+                if (d != 0) {
+                    val nr = (r + d).coerceIn(0, 255)
+                    val ng = (g + d).coerceIn(0, 255)
+                    val nb = (b + d).coerceIn(0, 255)
+                    pixels[i] = a or (nr shl 16) or (ng shl 8) or nb
+                }
+            }
+            out.setPixels(pixels, 0, w, 0, 0, w, h)
+        }
+
+        // Unsharp / cross sharpen
+        if (adj.sharpen > 1.0 && w > 2 && h > 2) {
+            val k = (adj.sharpen.coerceIn(0.0, 100.0) / 100.0 * 0.42).toFloat()
+            val srcPx = IntArray(w * h)
+            val dstPx = IntArray(w * h)
+            out.getPixels(srcPx, 0, w, 0, 0, w, h)
+            srcPx.copyInto(dstPx)
+            for (y in 1 until h - 1) {
+                val row = y * w
+                for (x in 1 until w - 1) {
+                    val idx = row + x
+                    val c = srcPx[idx]
+                    val u = srcPx[idx - w]
+                    val d = srcPx[idx + w]
+                    val l = srcPx[idx - 1]
+                    val r = srcPx[idx + 1]
+                    val cr = (c ushr 16) and 0xFF
+                    val cg = (c ushr 8) and 0xFF
+                    val cb = c and 0xFF
+                    val lr = ((u ushr 16) and 0xFF) + ((d ushr 16) and 0xFF) + ((l ushr 16) and 0xFF) + ((r ushr 16) and 0xFF)
+                    val lg = ((u ushr 8) and 0xFF) + ((d ushr 8) and 0xFF) + ((l ushr 8) and 0xFF) + ((r ushr 8) and 0xFF)
+                    val lb = (u and 0xFF) + (d and 0xFF) + (l and 0xFF) + (r and 0xFF)
+                    val nr = (cr + k * (4 * cr - lr)).roundToInt().coerceIn(0, 255)
+                    val ng = (cg + k * (4 * cg - lg)).roundToInt().coerceIn(0, 255)
+                    val nb = (cb + k * (4 * cb - lb)).roundToInt().coerceIn(0, 255)
+                    dstPx[idx] = (c and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
+                }
+            }
+            out.setPixels(dstPx, 0, w, 0, 0, w, h)
+        }
+
+        // Vignette overlay
+        if (adj.vignette > 0.5) {
+            val strength = (adj.vignette.coerceIn(0.0, 100.0) / 100.0 * 0.85).toFloat()
+            val radius = maxOf(w, h) * 0.72f
+            val vp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    w / 2f, h / 2f, radius,
+                    intArrayOf(0x00000000, ((strength * 255).toInt().coerceIn(0, 225) shl 24)),
+                    floatArrayOf(0.42f, 1f),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), vp)
+        }
+
+        // Grain
+        if (adj.grain > 1.0) {
+            addGrain(out, (adj.grain.coerceIn(0.0, 100.0) * 0.42).toFloat(), monochrome = true)
+        }
+
+        if (recycleInput && src !== out) src.recycle()
+        return out
+    }
+
+    fun blurBitmap(src: Bitmap, radiusFactor: Float, outW: Int, outH: Int, recycleInput: Boolean = false): Bitmap {
+        val factor = radiusFactor.coerceIn(0.05f, 1f)
+        val downScale = 3f + factor * 14f
+        val sw = maxOf(4, (outW / downScale).roundToInt())
+        val sh = maxOf(4, (outH / downScale).roundToInt())
+        val down = Bitmap.createScaledBitmap(src, sw, sh, true)
+        val mid = Bitmap.createScaledBitmap(down, maxOf(8, sw * 2), maxOf(8, sh * 2), true)
+        down.recycle()
+        val up = Bitmap.createScaledBitmap(mid, outW.coerceAtLeast(2), outH.coerceAtLeast(2), true)
+        mid.recycle()
+        if (recycleInput && src !== up) src.recycle()
+        return up
+    }
+
+    fun applyChromaKey(src: Bitmap, ck: ChromaKeySettings, recycleInput: Boolean = false): Bitmap {
+        if (!ck.enabled) return src
+        val w = src.width
+        val h = src.height
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val keyArg = ck.keyColor.toInt()
+        val kr = (keyArg ushr 16) and 0xFF
+        val kg = (keyArg ushr 8) and 0xFF
+        val kb = keyArg and 0xFF
+
+        val keyY = 0.299f * kr + 0.587f * kg + 0.114f * kb
+        val keyCb = -0.168736f * kr - 0.331264f * kg + 0.5f * kb
+        val keyCr = 0.5f * kr - 0.418688f * kg - 0.081312f * kb
+        val keyChromaMag = sqrt(keyCb * keyCb + keyCr * keyCr)
+        val isAchromatic = keyChromaMag < 20f
+
+        val sim = (ck.similarity.coerceIn(0.01, 1.0) * (if (isAchromatic) 190.0 else 155.0)).toFloat()
+        val smooth = (ck.smoothness.coerceIn(0.0, 1.0) * 110.0 + 4.0).toFloat()
+        val spillAmt = ck.spill.coerceIn(0.0, 1.0).toFloat()
+        val greenKey = !isAchromatic && kg >= kr && kg >= kb
+        val blueKey = !isAchromatic && kb > kr && kb > kg
+
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            val a = (px ushr 24) and 0xFF
+            if (a == 0) continue
+            var r = (px ushr 16) and 0xFF
+            var g = (px ushr 8) and 0xFF
+            var b = px and 0xFF
+
+            val dist = if (isAchromatic) {
+                val dr = (r - kr).toFloat()
+                val dg = (g - kg).toFloat()
+                val db = (b - kb).toFloat()
+                sqrt(dr * dr + dg * dg + db * db) * 0.65f
+            } else {
+                val py = 0.299f * r + 0.587f * g + 0.114f * b
+                val pcb = -0.168736f * r - 0.331264f * g + 0.5f * b
+                val pcr = 0.5f * r - 0.418688f * g - 0.081312f * b
+                val dCb = pcb - keyCb
+                val dCr = pcr - keyCr
+                val dY = (py - keyY) * 0.22f
+                sqrt(dCb * dCb + dCr * dCr + dY * dY)
+            }
+
+            val maskFactor = when {
+                dist <= sim -> 0f
+                dist >= sim + smooth -> 1f
+                else -> {
+                    val t = ((dist - sim) / smooth).coerceIn(0f, 1f)
+                    t * t * (3f - 2f * t)
+                }
+            }
+
+            val newA = (a * maskFactor).roundToInt().coerceIn(0, 255)
+            if (newA == 0) {
+                pixels[i] = 0
+                continue
+            }
+
+            if (spillAmt > 0.01f) {
+                if (greenKey) {
+                    val rbMax = maxOf(r, b)
+                    if (g > rbMax) {
+                        val excess = ((g - rbMax) * spillAmt).roundToInt()
+                        g = (g - excess).coerceIn(0, 255)
+                    }
+                } else if (blueKey) {
+                    val rgMax = maxOf(r, g)
+                    if (b > rgMax) {
+                        val excess = ((b - rgMax) * spillAmt).roundToInt()
+                        b = (b - excess).coerceIn(0, 255)
+                    }
+                }
+            }
+            pixels[i] = (newA shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
+        if (recycleInput && src !== out) src.recycle()
+        return out
+    }
+
+    fun applyMask(src: Bitmap, mask: MaskSettings, recycleInput: Boolean = false): Bitmap {
+        if (mask.shape == MaskShape.NONE) return src
+        val w = src.width
+        val h = src.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val outCanvas = Canvas(out)
+        outCanvas.drawBitmap(src, 0f, 0f, null)
+
+        val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val mc = Canvas(maskBmp)
+        if (mask.invert) mc.drawColor(Color.WHITE)
+
+        val cx = (mask.centerX.coerceIn(0.0, 1.0) * w).toFloat()
+        val cy = (mask.centerY.coerceIn(0.0, 1.0) * h).toFloat()
+        val minDim = min(w, h).toFloat().coerceAtLeast(1f)
+        val rx = (mask.scaleX.coerceIn(0.04, 2.0) * w * 0.5).toFloat().coerceAtLeast(2f)
+        val ry = (mask.scaleY.coerceIn(0.04, 2.0) * h * 0.5).toFloat().coerceAtLeast(2f)
+        val rot = mask.rotation.toFloat()
+        val featherPx = (mask.feather.coerceIn(0.0, 1.0) * minDim * 0.22).toFloat()
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (mask.invert) Color.BLACK else Color.WHITE
+            if (mask.invert) xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+        }
+
+        mc.save()
+        mc.translate(cx, cy)
+        mc.rotate(rot)
+
+        when (mask.shape) {
+            MaskShape.NONE -> Unit
+            MaskShape.LINEAR -> {
+                val halfSpan = maxOf(2f, featherPx * 1.6f)
+                val c0 = if (mask.invert) Color.TRANSPARENT else Color.WHITE
+                val c1 = if (mask.invert) Color.WHITE else Color.TRANSPARENT
+                val gp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    shader = LinearGradient(0f, -halfSpan, 0f, halfSpan, c0, c1, Shader.TileMode.CLAMP)
+                }
+                val reach = (w + h).toFloat()
+                if (mask.invert) maskBmp.eraseColor(Color.TRANSPARENT)
+                mc.drawRect(-reach, -reach, reach, reach, gp)
+            }
+            MaskShape.MIRROR -> {
+                val halfBand = (mask.scaleY.coerceIn(0.04, 1.5) * h * 0.5).toFloat().coerceAtLeast(4f)
+                val f = maxOf(2f, featherPx * 1.4f)
+                val reach = (w + h).toFloat()
+                val edge = halfBand + f
+                val innerStop = (halfBand / edge).coerceIn(0f, 0.99f)
+                val cCenter = if (mask.invert) Color.TRANSPARENT else Color.WHITE
+                val cEdge = if (mask.invert) Color.WHITE else Color.TRANSPARENT
+                if (mask.invert) maskBmp.eraseColor(Color.TRANSPARENT)
+                val gp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    shader = LinearGradient(
+                        0f, -edge, 0f, edge,
+                        intArrayOf(cEdge, cCenter, cCenter, cEdge),
+                        floatArrayOf(0f, 0.5f - innerStop * 0.5f, 0.5f + innerStop * 0.5f, 1f),
+                        Shader.TileMode.CLAMP,
+                    )
+                }
+                mc.drawRect(-reach, -reach, reach, reach, gp)
+            }
+            MaskShape.CIRCLE -> {
+                if (!mask.invert && featherPx > 1f) {
+                    paint.maskFilter = BlurMaskFilter(featherPx, BlurMaskFilter.Blur.NORMAL)
+                }
+                mc.drawOval(RectF(-rx, -ry, rx, ry), paint)
+            }
+            MaskShape.RECTANGLE -> {
+                if (!mask.invert && featherPx > 1f) {
+                    paint.maskFilter = BlurMaskFilter(featherPx, BlurMaskFilter.Blur.NORMAL)
+                }
+                val cr = (mask.cornerRadius.coerceIn(0.0, 1.0) * min(rx, ry)).toFloat()
+                mc.drawRoundRect(RectF(-rx, -ry, rx, ry), cr, cr, paint)
+            }
+            MaskShape.STAR -> {
+                if (!mask.invert && featherPx > 1f) {
+                    paint.maskFilter = BlurMaskFilter(featherPx, BlurMaskFilter.Blur.NORMAL)
+                }
+                val path = buildStarPath(rx, ry)
+                mc.drawPath(path, paint)
+            }
+            MaskShape.HEART -> {
+                if (!mask.invert && featherPx > 1f) {
+                    paint.maskFilter = BlurMaskFilter(featherPx, BlurMaskFilter.Blur.NORMAL)
+                }
+                val path = buildHeartPath(rx, ry)
+                mc.drawPath(path, paint)
+            }
+        }
+        mc.restore()
+
+        val dstIn = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        outCanvas.drawBitmap(maskBmp, 0f, 0f, dstIn)
+        maskBmp.recycle()
+
+        if (recycleInput && src !== out) src.recycle()
+        return out
+    }
+
+    fun applyBlendMode(paint: Paint, mode: BlendModeKind) {
+        when (mode) {
+            BlendModeKind.NORMAL -> paint.xfermode = null
+            BlendModeKind.MULTIPLY -> paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+            BlendModeKind.SCREEN -> paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SCREEN)
+            BlendModeKind.OVERLAY -> paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.OVERLAY)
+            BlendModeKind.DARKEN -> paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.DARKEN)
+            BlendModeKind.LIGHTEN -> paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.LIGHTEN)
+            BlendModeKind.ADD -> paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.ADD)
+            BlendModeKind.SOFT_LIGHT -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    paint.blendMode = BlendMode.SOFT_LIGHT
+                } else {
+                    paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.OVERLAY)
+                }
+            }
+        }
+    }
+
+    private fun buildStarPath(rx: Float, ry: Float): Path {
+        val path = Path()
+        val outerR = 1.0f
+        val innerR = 0.42f
+        val pts = 10
+        for (i in 0 until pts) {
+            val angle = -PI / 2.0 + i * (PI / 5.0)
+            val rad = if (i % 2 == 0) outerR else innerR
+            val x = (cos(angle) * rad * rx).toFloat()
+            val y = (sin(angle) * rad * ry).toFloat()
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        path.close()
+        return path
+    }
+
+    private fun buildHeartPath(rx: Float, ry: Float): Path {
+        val path = Path()
+        path.moveTo(0f, ry * 0.85f)
+        path.cubicTo(-rx * 1.15f, ry * 0.15f, -rx * 0.95f, -ry * 0.95f, 0f, -ry * 0.35f)
+        path.cubicTo(rx * 0.95f, -ry * 0.95f, rx * 1.15f, ry * 0.15f, 0f, ry * 0.85f)
+        path.close()
+        return path
     }
 
     fun applyEffect(
