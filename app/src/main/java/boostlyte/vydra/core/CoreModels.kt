@@ -40,7 +40,7 @@ class CancelToken {
 
 enum class LaneKind { MAIN, OVERLAY, AUDIO }
 
-enum class ClipKind { VIDEO, IMAGE, TEXT, AUDIO, BLANK, MISSING }
+enum class ClipKind { VIDEO, IMAGE, TEXT, AUDIO, BLANK, STICKER, ADJUSTMENT, MISSING }
 
 enum class ExportQuality { LOW, MEDIUM, HIGH }
 
@@ -198,6 +198,33 @@ data class ChromaKeySettings(
 
 enum class CaptionAnimStyle { NONE, WORD_HIGHLIGHT, WORD_POP, KARAOKE_BOX, FADE_UP, TYPEWRITER }
 
+enum class VoiceEffectPreset(val label: String) {
+    NONE("Normal"),
+    EQ_VOCAL_CRISP("Vocal crisp"),
+    EQ_BASS_BOOST("Bass boost"),
+    EQ_RADIO("Radio"),
+    EQ_PHONE("Phone"),
+    EQ_WARM("Warm studio"),
+    VOICE_DEEP("Deep"),
+    VOICE_HIGH("Chipmunk"),
+    VOICE_ROBOT("Robot"),
+    VOICE_ECHO("Echo"),
+    VOICE_MEGAPHONE("Megaphone"),
+}
+
+data class AudioEqSettings(
+    val preset: VoiceEffectPreset = VoiceEffectPreset.NONE,
+    val bassDb: Double = 0.0,
+    val midDb: Double = 0.0,
+    val trebleDb: Double = 0.0,
+) {
+    val isActive: Boolean
+        get() = preset != VoiceEffectPreset.NONE ||
+            kotlin.math.abs(bassDb) >= 0.25 ||
+            kotlin.math.abs(midDb) >= 0.25 ||
+            kotlin.math.abs(trebleDb) >= 0.25
+}
+
 data class ClipInfo(
     val id: ULong,
     val item: ULong,
@@ -241,6 +268,10 @@ data class ClipInfo(
     val mask: MaskSettings = MaskSettings(),
     val blendMode: BlendModeKind = BlendModeKind.NORMAL,
     val chromaKey: ChromaKeySettings = ChromaKeySettings(),
+    val stickerId: String = "",
+    val stickerColor: UInt = 0xFFFD6C32u,
+    val beatMarkers: List<Long> = emptyList(),
+    val audioEffect: AudioEqSettings = AudioEqSettings(),
 )
 
 data class LaneInfo(

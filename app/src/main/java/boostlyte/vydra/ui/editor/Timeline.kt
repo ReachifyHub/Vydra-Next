@@ -636,6 +636,8 @@ private fun DrawScope.drawClip(
     val colors = when {
         c.kind == ClipKind.MISSING -> Fc.MissingClip
         c.kind == ClipKind.TEXT -> if (selected) Fc.TextClipSelected else Fc.TextClip
+        c.kind == ClipKind.STICKER -> if (selected) Fc.StickerClipSelected else Fc.StickerClip
+        c.kind == ClipKind.ADJUSTMENT -> if (selected) Fc.AdjustmentClipSelected else Fc.AdjustmentClip
         c.kind == ClipKind.AUDIO -> if (c.muted) Fc.MutedClip else Fc.AudioClip
         c.kind == ClipKind.BLANK -> Fc.BlankClip
         c.hasAudio && !c.muted -> Fc.VideoClip
@@ -696,6 +698,21 @@ private fun DrawScope.drawClip(
                 val lay = measurer.measure(c.text.replace('\n', ' '), TextStyle(fontFamily = Inter, fontSize = 11.sp, color = colors.content), maxLines = 1)
                 drawText(lay, topLeft = Offset(max(r.left, 0f) + 8 * dp, r.top + (r.height - lay.size.height) / 2f))
             }
+            ClipKind.STICKER -> {
+                val emoji = boostlyte.vydra.core.StickerCatalog.find(c.stickerId)?.emoji.orEmpty()
+                val label = if (emoji.isNotEmpty()) "$emoji ${c.name}" else "★ ${c.name.ifBlank { "Sticker" }}"
+                val lay = measurer.measure(label, TextStyle(fontFamily = Inter, fontSize = 11.sp, color = colors.content), maxLines = 1)
+                drawText(lay, topLeft = Offset(max(r.left, 0f) + 8 * dp, r.top + (r.height - lay.size.height) / 2f))
+            }
+            ClipKind.ADJUSTMENT -> {
+                val label = buildString {
+                    append("✦ Adjust")
+                    if (c.filter.isNotEmpty()) append(" • ").append(c.filter)
+                    if (c.effect.isNotEmpty()) append(" • ").append(c.effect)
+                }
+                val lay = measurer.measure(label, TextStyle(fontFamily = Inter, fontSize = 11.sp, color = colors.content), maxLines = 1)
+                drawText(lay, topLeft = Offset(max(r.left, 0f) + 8 * dp, r.top + (r.height - lay.size.height) / 2f))
+            }
             ClipKind.AUDIO -> {
                 val label = when {
                     c.voiceover -> "● " + c.name
@@ -724,8 +741,20 @@ private fun DrawScope.drawClip(
                 drawText(lay, topLeft = Offset(bx + 3 * dp, by + 1 * dp))
             }
         }
+        // Beat marker dots along bottom of audio & audible video clips
+        if (c.beatMarkers.isNotEmpty() && (c.kind == ClipKind.AUDIO || (c.kind == ClipKind.VIDEO && c.hasAudio))) {
+            val br = 2.6f * dp
+            val by = r.bottom - 5.5f * dp
+            val x0 = max(r.left, 0f)
+            val x1 = min(r.right, size.width)
+            for (b in c.beatMarkers) {
+                val bx = r.left + (b.toDouble() / TPS * ed.pxPerSecond).toFloat()
+                if (bx < x0 - br || bx > x1 + br) continue
+                drawCircle(Color(0xFFFFD60A), br, Offset(bx, by))
+            }
+        }
         // Visual keyframe diamond markers (position/scale/rotation/opacity)
-        if ((c.kind == ClipKind.VIDEO || c.kind == ClipKind.IMAGE || c.kind == ClipKind.TEXT) && c.visualKeyframes.isNotEmpty()) {
+        if ((c.kind == ClipKind.VIDEO || c.kind == ClipKind.IMAGE || c.kind == ClipKind.TEXT || c.kind == ClipKind.STICKER) && c.visualKeyframes.isNotEmpty()) {
             val kr = 4.2f * dp
             val ky = r.bottom - (if (waveH > 0f) waveH + 8 * dp else 8 * dp)
             val x0 = max(r.left, 0f)
@@ -763,7 +792,7 @@ private fun DrawScope.drawClipSelection(
     drawRect(Color.White, Offset(r.left, r.bottom - 2 * dp), Size(r.width, 2 * dp))
     drawHandle(Rect(r.left - hw, r.top, r.left, r.bottom), left = true, dp)
     drawHandle(Rect(r.right, r.top, r.right + hw, r.bottom), left = false, dp)
-    if (lane.kind == LaneKind.MAIN || c.kind == ClipKind.TEXT) {
+    if (lane.kind == LaneKind.MAIN || c.kind == ClipKind.TEXT || c.kind == ClipKind.STICKER || c.kind == ClipKind.ADJUSTMENT) {
         val label = TimelineMath.badge(displayDuration)
         val lay = measurer.measure(label, TextStyle(fontFamily = Inter, fontSize = 13.sp, color = Fc.AccentLight))
         val bw = lay.size.width + 8 * dp

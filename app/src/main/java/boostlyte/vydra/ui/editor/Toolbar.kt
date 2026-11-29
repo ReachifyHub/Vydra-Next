@@ -109,6 +109,8 @@ private fun addTools(ed: EditorController) = listOf(
     Tool("editor_tool_overlay", "Overlay", LucideIcons.PictureInPicture2.glyph()) { ed.addOverlay(PickKind.PhotosAndVideos) },
     Tool("editor_tool_audio", "Audio", LucideIcons.Music.glyph()) { ed.submenu = Submenu.AddAudio },
     Tool("editor_tool_text", "Text", LucideIcons.Type.glyph()) { ed.panel = Panel.TextInput(null) },
+    Tool("editor_tool_stickers", "Stickers", LucideIcons.Smile.glyph()) { ed.panel = Panel.StickerPicker(null) },
+    Tool("editor_tool_adjust_layer", "Adjust layer", LucideIcons.Layers.glyph()) { ed.addAdjustmentClip() },
     Tool("editor_tool_captions", "Captions", LucideIcons.Captions.glyph(), enabled = ed.duration > 0) { ed.panel = Panel.Captions },
     Tool("editor_tool_auto_assemble", "Auto assemble", LucideIcons.WandSparkles.glyph()) { ed.panel = Panel.AutoAssemble },
     Tool("editor_tool_files", "Files", LucideIcons.File.glyph()) { ed.submenu = Submenu.Files },
@@ -119,6 +121,7 @@ private fun addTools(ed: EditorController) = listOf(
 
 private fun addAudioTools(ed: EditorController) = listOf(
     Tool("editor_tool_audio_files", "Audio", LucideIcons.Music.glyph()) { ed.openAudioLibrary() },
+    Tool("editor_tool_sfx", "Sound FX", LucideIcons.Zap.glyph()) { ed.submenu = Submenu.None; ed.panel = Panel.Sfx },
     Tool("editor_tool_voiceover", "Voiceover", LucideIcons.Mic.glyph()) { ed.submenu = Submenu.None; ed.panel = Panel.Voiceover },
     Tool("editor_tool_text_to_speech", "Text to speech", LucideIcons.Speech.glyph()) { ed.submenu = Submenu.None; ed.panel = Panel.Speech(null) },
     Tool("editor_tool_extract_audio_file", "Extract audio", LucideIcons.AudioLines.glyph()) { ed.extractAudioFromFile() },
@@ -169,11 +172,31 @@ private fun clipTools(ed: EditorController, c: ClipInfo): List<Tool> {
             Tool("editor_tool_opacity", "Opacity", Glyphs.Checker) { ed.panel = Panel.Opacity },
             split, delete, duplicate,
         )
+        ClipKind.STICKER -> listOf(
+            Tool("editor_tool_edit_sticker", "Sticker", LucideIcons.Smile.glyph(), active = ed.panel is Panel.StickerPicker) { ed.panel = Panel.StickerPicker(c.id) },
+            Tool("editor_tool_keyframes", "Keyframe", Glyphs.keyframe(filled = c.visualKeyframes.isNotEmpty()), active = ed.panel == Panel.Keyframes) { ed.panel = Panel.Keyframes },
+            Tool("editor_tool_blend", "Blend", LucideIcons.Blend.glyph(), active = ed.panel == Panel.Blend || c.blendMode != boostlyte.vydra.core.BlendModeKind.NORMAL) { ed.panel = Panel.Blend },
+            Tool("editor_tool_animation", "Animation", LucideIcons.Sparkles.glyph()) { ed.panel = Panel.Animation },
+            Tool("editor_tool_opacity", "Opacity", Glyphs.Checker) { ed.panel = Panel.Opacity },
+            Tool("editor_tool_flip_h", "Mirror", LucideIcons.FlipVertical2.glyph()) { ed.toggleMirror() },
+            Tool("editor_tool_flip_v", "Flip", LucideIcons.FlipHorizontal2.glyph()) { ed.toggleFlip() },
+            split, delete, duplicate,
+        )
+        ClipKind.ADJUSTMENT -> listOf(
+            Tool("editor_tool_adjust", "Adjust", LucideIcons.SlidersHorizontal.glyph(), active = ed.panel == Panel.Adjust) { ed.panel = Panel.Adjust },
+            Tool("editor_tool_filters", "Filters", LucideIcons.SwatchBook.glyph(), active = ed.panel == Panel.Filters) { ed.panel = Panel.Filters },
+            Tool("editor_tool_effects", "Effects", LucideIcons.WandSparkles.glyph(), active = ed.panel == Panel.Effects) { ed.panel = Panel.Effects },
+            Tool("editor_tool_animation", "Animation", LucideIcons.Sparkles.glyph(), active = ed.panel == Panel.Animation) { ed.panel = Panel.Animation },
+            Tool("editor_tool_opacity", "Opacity", Glyphs.Checker, active = ed.panel == Panel.Opacity) { ed.panel = Panel.Opacity },
+            split, delete, duplicate,
+        )
         ClipKind.AUDIO -> listOfNotNull(
             if (c.speech) Tool("editor_tool_edit_speech", "Edit speech", LucideIcons.Speech.glyph()) { ed.panel = Panel.Speech(c.id) } else null,
             split, delete,
             Tool("editor_tool_volume", "Volume", (if (c.muted) LucideIcons.VolumeX else LucideIcons.Volume2).glyph()) { ed.panel = Panel.Volume },
             Tool("editor_tool_fade", "Fade", LucideIcons.ChartSpline.glyph()) { ed.panel = Panel.Fade },
+            Tool("editor_tool_voice_fx", "Voice FX", LucideIcons.Headphones.glyph(), active = ed.panel == Panel.VoiceFx || c.audioEffect.isActive) { ed.panel = Panel.VoiceFx },
+            Tool("editor_tool_beats", "Beats", LucideIcons.Activity.glyph(), active = ed.panel == Panel.Beats || c.beatMarkers.isNotEmpty()) { ed.panel = Panel.Beats },
             Tool("editor_tool_denoise", "Denoise", LucideIcons.AudioWaveform.glyph()) { ed.panel = Panel.Denoise },
             duplicate, replace,
         )
@@ -202,6 +225,8 @@ private fun retimeTools(ed: EditorController, c: ClipInfo) = listOf(
 private fun clipAudioTools(ed: EditorController, c: ClipInfo) = listOf(
     Tool("editor_tool_volume", "Volume", (if (c.muted) LucideIcons.VolumeX else LucideIcons.Volume2).glyph(), active = ed.panel == Panel.Volume) { ed.panel = Panel.Volume },
     Tool("editor_tool_fade", "Fade", LucideIcons.ChartSpline.glyph(), active = ed.panel == Panel.Fade) { ed.panel = Panel.Fade },
+    Tool("editor_tool_voice_fx", "Voice FX", LucideIcons.Headphones.glyph(), active = ed.panel == Panel.VoiceFx || c.audioEffect.isActive) { ed.panel = Panel.VoiceFx },
+    Tool("editor_tool_beats", "Beats", LucideIcons.Activity.glyph(), active = ed.panel == Panel.Beats || c.beatMarkers.isNotEmpty()) { ed.panel = Panel.Beats },
     Tool("editor_tool_denoise", "Denoise", LucideIcons.AudioWaveform.glyph(), active = ed.panel == Panel.Denoise) { ed.panel = Panel.Denoise },
     Tool("editor_tool_extract_audio", "Extract audio", LucideIcons.AudioLines.glyph(), enabled = c.speed < 5.0) { ed.extractAudio() },
 )

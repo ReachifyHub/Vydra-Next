@@ -306,7 +306,7 @@ private fun Preview(ed: EditorController, modifier: Modifier) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val sel = ed.selectedClip
-    val movable = sel != null && sel.kind != ClipKind.AUDIO && sel.kind != ClipKind.MISSING && ed.panel !is Panel.TextInput
+    val movable = sel != null && sel.kind != ClipKind.AUDIO && sel.kind != ClipKind.MISSING && sel.kind != ClipKind.ADJUSTMENT && ed.panel !is Panel.TextInput
     val insideClip = sel != null && ed.playhead >= sel.start && ed.playhead <= sel.start + sel.duration
     var placement by remember { mutableStateOf<Placement?>(null) }
     LaunchedEffect(sel?.id, t?.revision, if (sel?.visualKeyframes?.isNotEmpty() == true) ed.playhead else 0L) {

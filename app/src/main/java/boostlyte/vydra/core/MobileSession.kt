@@ -150,6 +150,34 @@ class MobileSession {
         TimelineEdits.addText(store, text)?.toULong()
     }
 
+    fun addSticker(stickerId: String, color: UInt? = null): ULong = synchronized(lock) {
+        TimelineEdits.addSticker(store, stickerId, color).toULong()
+    }
+
+    fun setSticker(clip: ULong, stickerId: String, color: UInt) = synchronized(lock) {
+        TimelineEdits.setSticker(store, clip.toLong(), stickerId, color)
+    }
+
+    fun addAdjustmentClip(): ULong = synchronized(lock) {
+        TimelineEdits.addAdjustmentClip(store).toULong()
+    }
+
+    fun toggleBeatMarker(clip: ULong, timeTicks: Long) = synchronized(lock) {
+        TimelineEdits.toggleBeatMarker(store, clip.toLong(), timeTicks)
+    }
+
+    fun setBeatMarkers(clip: ULong, markers: List<Long>) = synchronized(lock) {
+        TimelineEdits.setBeatMarkers(store, clip.toLong(), markers)
+    }
+
+    fun clearBeatMarkers(clip: ULong) = synchronized(lock) {
+        TimelineEdits.clearBeatMarkers(store, clip.toLong())
+    }
+
+    fun setAudioEffect(clip: ULong, effect: AudioEqSettings, merge: Boolean, all: Boolean) = synchronized(lock) {
+        TimelineEdits.setAudioEffect(store, clip.toLong(), effect, merge, all)
+    }
+
     fun addSpeechFile(path: String, settings: SpeechSettings): ULong = synchronized(lock) {
         SpeechAndCaptions.addSpeechFile(store, path, settings).toULong()
     }

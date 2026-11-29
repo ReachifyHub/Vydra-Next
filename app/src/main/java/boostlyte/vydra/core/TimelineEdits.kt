@@ -154,7 +154,7 @@ object TimelineEdits {
 
     fun switchTrack(store: ProjectStore, clipId: Long) {
         val loc = findClipOrThrow(store.snapshot, clipId)
-        if (!loc.isVideo || loc.clip.kind == ClipKind.TEXT || loc.clip.kind == ClipKind.BLANK) {
+        if (!loc.isVideo || loc.clip.kind == ClipKind.TEXT || loc.clip.kind == ClipKind.BLANK || loc.clip.kind == ClipKind.STICKER || loc.clip.kind == ClipKind.ADJUSTMENT) {
             throw MobileException("Only photo or video clips can switch tracks.")
         }
         store.recordEdit(if (loc.isMain) "Move to overlay" else "Move to main") { snap ->
@@ -270,6 +270,143 @@ object TimelineEdits {
         return cid
     }
 
+    fun addSticker(store: ProjectStore, stickerId: String, color: UInt? = null): Long {
+        val def = StickerCatalog.find(stickerId) ?: throw MobileException("Unknown sticker $stickerId.")
+        val chosenColor = color ?: def.defaultColor
+        var cid = 0L
+        store.recordEdit("Add sticker") { snap ->
+            val at = snap.snap(snap.playhead)
+            val dur = snap.snap(STILL_DURATION)
+            val itemId = snap.allocId()
+            snap.items[itemId] = MediaItemRecord(
+                id = itemId,
+                name = def.label,
+                kind = ClipKind.STICKER,
+            )
+            val lane = pickOverlayLane(snap, at, at + dur)
+            cid = snap.allocId()
+            lane.clips += ClipRecord(
+                id = cid,
+                itemId = itemId,
+                kind = ClipKind.STICKER,
+                start = at,
+                duration = dur,
+                name = def.label,
+                stickerId = def.id,
+                stickerColor = chosenColor,
+            )
+            lane.sort()
+            snap.selectedClip = cid
+            snap.selectedTransition = null
+        }
+        return cid
+    }
+
+    fun setSticker(store: ProjectStore, clipId: Long, stickerId: String, color: UInt) {
+        val def = StickerCatalog.find(stickerId) ?: throw MobileException("Unknown sticker $stickerId.")
+        val loc = findClipOrThrow(store.snapshot, clipId)
+        if (loc.clip.kind != ClipKind.STICKER) throw MobileException("Not a sticker clip.")
+        store.recordEdit("Edit sticker", mergeKey = "stk:$clipId") { snap ->
+            val c = findClipOrThrow(snap, clipId).clip
+            c.stickerId = def.id
+            c.stickerColor = color
+            c.name = def.label
+        }
+    }
+
+    fun addAdjustmentClip(store: ProjectStore): Long {
+        var cid = 0L
+        store.recordEdit("Add adjustment layer") { snap ->
+            val at = snap.snap(snap.playhead)
+            val dur = snap.snap(STILL_DURATION)
+            val itemId = snap.allocId()
+            snap.items[itemId] = MediaItemRecord(
+                id = itemId,
+                name = "Adjustment",
+                kind = ClipKind.ADJUSTMENT,
+            )
+            val lane = pickOverlayLane(snap, at, at + dur)
+            cid = snap.allocId()
+            lane.clips += ClipRecord(
+                id = cid,
+                itemId = itemId,
+                kind = ClipKind.ADJUSTMENT,
+                start = at,
+                duration = dur,
+                name = "Adjustment",
+            )
+            lane.sort()
+            snap.selectedClip = cid
+            snap.selectedTransition = null
+        }
+        return cid
+    }
+
+    fun toggleBeatMarker(store: ProjectStore, clipId: Long, timeTicks: Long) {
+        val loc = findClipOrThrow(store.snapshot, clipId)
+        val c0 = loc.clip
+        val item0 = store.snapshot.items[c0.itemId]
+        val audible = c0.kind == ClipKind.AUDIO || (c0.kind == ClipKind.VIDEO && item0?.hasAudio == true)
+        if (!audible) throw MobileException("Beat markers apply to audio clips or videos with sound.")
+        store.recordEdit("Beat marker") { snap ->
+            val c = findClipOrThrow(snap, clipId).clip
+            val rel = (snap.snap(timeTicks) - c.start).coerceIn(0L, c.duration)
+            val tol = max(snap.frameDuration() * 2, (TPS * 0.08).toLong())
+            val idx = c.beatMarkers.indexOfFirst { abs(it - rel) <= tol }
+            if (idx >= 0) {
+                c.beatMarkers.removeAt(idx)
+            } else {
+                c.beatMarkers.add(rel)
+                c.beatMarkers.sort()
+            }
+        }
+    }
+
+    fun setBeatMarkers(store: ProjectStore, clipId: Long, markers: List<Long>) {
+        val loc = findClipOrThrow(store.snapshot, clipId)
+        val c0 = loc.clip
+        val item0 = store.snapshot.items[c0.itemId]
+        val audible = c0.kind == ClipKind.AUDIO || (c0.kind == ClipKind.VIDEO && item0?.hasAudio == true)
+        if (!audible) throw MobileException("Beat markers apply to audio clips or videos with sound.")
+        store.recordEdit("Beat markers") { snap ->
+            val c = findClipOrThrow(snap, clipId).clip
+            c.beatMarkers.clear()
+            c.beatMarkers.addAll(markers.map { it.coerceIn(0L, c.duration) }.distinct().sorted())
+        }
+    }
+
+    fun clearBeatMarkers(store: ProjectStore, clipId: Long) {
+        findClipOrThrow(store.snapshot, clipId)
+        store.recordEdit("Clear beat markers") { snap ->
+            findClipOrThrow(snap, clipId).clip.beatMarkers.clear()
+        }
+    }
+
+    fun setAudioEffect(store: ProjectStore, clipId: Long, effect: AudioEqSettings, merge: Boolean, all: Boolean) {
+        val clean = AudioEqSettings(
+            preset = effect.preset,
+            bassDb = effect.bassDb.coerceIn(-12.0, 12.0),
+            midDb = effect.midDb.coerceIn(-12.0, 12.0),
+            trebleDb = effect.trebleDb.coerceIn(-12.0, 12.0),
+        )
+        val mk = if (merge && !all) "afx:$clipId:${clean.preset.name}" else null
+        store.recordEdit("Voice & EQ", mk) { snap ->
+            if (all) {
+                for (lane in snap.audioLanes) {
+                    for (c in lane.clips) c.audioEffect = clean.copy()
+                }
+                for (lane in snap.videoLanes) {
+                    for (c in lane.clips) {
+                        val item = snap.items[c.itemId]
+                        if (c.kind == ClipKind.VIDEO && item?.hasAudio == true) c.audioEffect = clean.copy()
+                    }
+                }
+            } else {
+                findClipOrThrow(snap, clipId).clip.audioEffect = clean.copy()
+            }
+        }
+    }
+
     fun split(store: ProjectStore, clipId: Long): Long {
         val loc = store.findClip(clipId) ?: throw MobileException("Clip not found.")
         val c = loc.clip
@@ -288,7 +425,13 @@ object TimelineEdits {
             val origTotalDur = orig.duration
             val rightDur = (origTotalDur - leftDur).coerceAtLeast(snap.frameDuration())
             val rightStart = orig.start + leftDur
-            val rightSourceIn = if (orig.kind == ClipKind.IMAGE || orig.kind == ClipKind.BLANK || orig.kind == ClipKind.TEXT) {
+            val rightSourceIn = if (
+                orig.kind == ClipKind.IMAGE ||
+                orig.kind == ClipKind.BLANK ||
+                orig.kind == ClipKind.TEXT ||
+                orig.kind == ClipKind.STICKER ||
+                orig.kind == ClipKind.ADJUSTMENT
+            ) {
                 0L
             } else {
                 orig.sourceIn + SpeedCurveMath.sourceOffsetTicks(leftDur, origTotalDur, orig.speed, orig.speedCurve)
@@ -297,6 +440,7 @@ object TimelineEdits {
             secondId = snap.allocId()
             val origKeyframes = orig.volumeKeyframes.toList()
             val origVisualKeyframes = orig.visualKeyframes.toList()
+            val origBeats = orig.beatMarkers.toList()
             val origCurve = orig.speedCurve.toList()
             val boundaryTransform = if (origVisualKeyframes.isNotEmpty()) effectiveTransformAt(snap, orig, leftDur) else null
             val right = orig.copyDeep().copy(
@@ -311,6 +455,13 @@ object TimelineEdits {
             orig.fadeOut = minOf(orig.fadeOut, leftDur)
             orig.animOut = ""
             right.fadeOut = minOf(right.fadeOut, rightDur)
+
+            if (origBeats.isNotEmpty()) {
+                orig.beatMarkers.clear()
+                orig.beatMarkers.addAll(origBeats.filter { it <= leftDur })
+                right.beatMarkers.clear()
+                right.beatMarkers.addAll(origBeats.filter { it > leftDur }.map { (it - leftDur).coerceIn(0L, rightDur) })
+            }
 
             if (origCurve.size >= 2) {
                 val (leftCurve, rightCurve) = SpeedCurveMath.splitCurveAtTimelineTick(leftDur, origTotalDur, origCurve)
@@ -450,7 +601,7 @@ object TimelineEdits {
 
     fun replace(store: ProjectStore, clipId: Long, path: String) {
         val loc = findClipOrThrow(store.snapshot, clipId)
-        if (!loc.isVideo || loc.clip.kind == ClipKind.TEXT || loc.clip.kind == ClipKind.BLANK) {
+        if (!loc.isVideo || loc.clip.kind == ClipKind.TEXT || loc.clip.kind == ClipKind.BLANK || loc.clip.kind == ClipKind.STICKER || loc.clip.kind == ClipKind.ADJUSTMENT) {
             throw MobileException("Only photo or video clips can be replaced.")
         }
         val probed = MediaProber.probe(path)
@@ -778,7 +929,7 @@ object TimelineEdits {
             if (all) {
                 for (lane in snap.videoLanes) {
                     for (c in lane.clips) {
-                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO) {
+                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO && c.kind != ClipKind.STICKER) {
                             c.filter = filter
                             c.filterAmount = amt
                         }
@@ -802,7 +953,7 @@ object TimelineEdits {
             if (all) {
                 for (lane in snap.videoLanes) {
                     for (c in lane.clips) {
-                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO) {
+                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO && c.kind != ClipKind.STICKER) {
                             c.effect = effect
                             c.effectAmount = amt
                         }
@@ -968,7 +1119,7 @@ object TimelineEdits {
             if (all) {
                 for (lane in snap.videoLanes) {
                     for (c in lane.clips) {
-                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO) c.mask = clean.copy()
+                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO && c.kind != ClipKind.STICKER && c.kind != ClipKind.ADJUSTMENT) c.mask = clean.copy()
                     }
                 }
             } else {
@@ -982,7 +1133,7 @@ object TimelineEdits {
             if (all) {
                 for (lane in snap.videoLanes) {
                     for (c in lane.clips) {
-                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO) c.blendMode = mode
+                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO && c.kind != ClipKind.ADJUSTMENT) c.blendMode = mode
                     }
                 }
             } else {
@@ -1004,7 +1155,7 @@ object TimelineEdits {
             if (all) {
                 for (lane in snap.videoLanes) {
                     for (c in lane.clips) {
-                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO) c.chromaKey = clean.copy()
+                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO && c.kind != ClipKind.STICKER && c.kind != ClipKind.ADJUSTMENT) c.chromaKey = clean.copy()
                     }
                 }
             } else {
@@ -1039,7 +1190,7 @@ object TimelineEdits {
             if (all) {
                 for (lane in snap.videoLanes) {
                     for (c in lane.clips) {
-                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO) c.adjust = clean.copy()
+                        if (c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO && c.kind != ClipKind.STICKER) c.adjust = clean.copy()
                     }
                 }
             } else {
@@ -1098,8 +1249,12 @@ object TimelineEdits {
             if (all) {
                 for (lane in snap.videoLanes) {
                     for (c in lane.clips) {
-                        val sameGroup = (targetKind == ClipKind.TEXT && c.kind == ClipKind.TEXT) ||
-                            (targetKind != ClipKind.TEXT && c.kind != ClipKind.TEXT && c.kind != ClipKind.AUDIO)
+                        val sameGroup = when (targetKind) {
+                            ClipKind.TEXT -> c.kind == ClipKind.TEXT
+                            ClipKind.STICKER -> c.kind == ClipKind.STICKER
+                            ClipKind.ADJUSTMENT -> c.kind == ClipKind.ADJUSTMENT
+                            else -> c.kind != ClipKind.TEXT && c.kind != ClipKind.STICKER && c.kind != ClipKind.ADJUSTMENT && c.kind != ClipKind.AUDIO
+                        }
                         if (sameGroup) applyTo(c)
                     }
                 }
@@ -1446,6 +1601,13 @@ object TimelineEdits {
             val st = c.textStyle ?: TextStyle("Inter", "SemiBold", snap.width * 0.13, 0xFFFFFFFFu, null, null, false, TextAlign.CENTER, 1.0)
             val (tw, th) = TextMeasureHelper.measureTextBox(c.text.ifBlank { " " }, st, snap.width)
             return tw.toDouble().coerceAtLeast(40.0) to th.toDouble().coerceAtLeast(40.0)
+        }
+        if (c.kind == ClipKind.STICKER) {
+            val s = min(snap.width, snap.height).toDouble().coerceAtLeast(100.0) * 0.36
+            return s to s
+        }
+        if (c.kind == ClipKind.ADJUSTMENT) {
+            return snap.width.toDouble() to snap.height.toDouble()
         }
         val item = snap.items[c.itemId]
         val iw = ((item?.width ?: 0).takeIf { it > 0 } ?: snap.width).toDouble()

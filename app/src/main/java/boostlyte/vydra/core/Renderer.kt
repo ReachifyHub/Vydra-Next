@@ -69,7 +69,11 @@ class Renderer(
             val lane = snapshot.videoLanes[li]
             for (c in lane.clips) {
                 if (time >= c.start && time < c.end) {
-                    renderOverlayClip(canvas, c, time, outW, outH, sx, draft)
+                    if (c.kind == ClipKind.ADJUSTMENT) {
+                        applyAdjustmentOverlay(outBmp, c, time)
+                    } else {
+                        renderOverlayClip(canvas, c, time, outW, outH, sx, draft)
+                    }
                 }
             }
         }
@@ -230,9 +234,14 @@ class Renderer(
             val activeFrames = (lastIdx - firstIdx).coerceAtLeast(0)
             if (activeFrames == 0) continue
 
-            if (c.denoise > 0.005) {
+            val hasFx = c.audioEffect.isActive
+            if (c.denoise > 0.005 || hasFx) {
                 val maxPastFrames = max(0L, (start + firstIdx) - clipStartSample)
-                val warmup = min(AudioDenoiser.WARMUP_FRAMES.toLong(), maxPastFrames).toInt()
+                val wantedWarmup = max(
+                    if (c.denoise > 0.005) AudioDenoiser.WARMUP_FRAMES else 0,
+                    if (hasFx) VoiceAudioProcessor.WARMUP_FRAMES else 0,
+                )
+                val warmup = min(wantedWarmup.toLong(), maxPastFrames).toInt()
                 val totalWin = warmup + activeFrames
                 val winBuf = FloatArray(totalWin * 2)
                 for (j in 0 until totalWin) {
@@ -249,7 +258,12 @@ class Renderer(
                     winBuf[j * 2] = l0 * (1f - frac) + l1 * frac
                     winBuf[j * 2 + 1] = r0 * (1f - frac) + r1 * frac
                 }
-                AudioDenoiser.processInPlace(winBuf, totalWin, rate, c.denoise)
+                if (c.denoise > 0.005) {
+                    AudioDenoiser.processInPlace(winBuf, totalWin, rate, c.denoise)
+                }
+                if (hasFx) {
+                    VoiceAudioProcessor.processInPlace(winBuf, totalWin, rate, c.audioEffect)
+                }
                 for (k in 0 until activeFrames) {
                     val outI = firstIdx + k
                     val sampleTick = (start + outI) * ticksPerSample
@@ -452,6 +466,49 @@ class Renderer(
         drawClipTransformed(canvas, clip, time, outW, outH, scaleToCanvas, draft)
     }
 
+    private fun applyAdjustmentOverlay(outBmp: Bitmap, c: ClipRecord, time: Long) {
+        if (c.adjust.isIdentity && c.filter.isEmpty() && c.effect.isEmpty()) return
+        val relTicks = (time - c.start).coerceAtLeast(0L)
+        val effOpacity = TimelineEdits.effectiveVisualOpacityAt(c.opacity, c.visualKeyframes, relTicks)
+        if (effOpacity <= 0.001) return
+        val anim = PresetsCatalog.computeClipAnimation(
+            animIn = c.animIn,
+            animInDuration = c.animInDuration,
+            animOut = c.animOut,
+            animOutDuration = c.animOutDuration,
+            relTimeTicks = relTicks,
+            clipDurationTicks = c.duration,
+        )
+        val effectiveAlpha = (effOpacity.coerceIn(0.0, 1.0) * anim.alpha).coerceIn(0.0, 1.0)
+        if (effectiveAlpha <= 0.001) return
+
+        var work = outBmp
+        var ownsWork = false
+        if (!c.adjust.isIdentity) {
+            val adjusted = PixelEffects.applyAdjust(work, c.adjust, recycleInput = ownsWork)
+            if (adjusted !== work) ownsWork = true
+            work = adjusted
+        }
+        if (c.filter.isNotEmpty()) {
+            val filtered = PixelEffects.applyFilter(work, c.filter, c.filterAmount, recycleInput = ownsWork)
+            if (filtered !== work) ownsWork = true
+            work = filtered
+        }
+        if (c.effect.isNotEmpty()) {
+            val sec = relTicks.toDouble() / TPS
+            val effected = PixelEffects.applyEffect(work, c.effect, c.effectAmount, sec, recycleInput = ownsWork)
+            if (effected !== work) ownsWork = true
+            work = effected
+        }
+        if (ownsWork && work !== outBmp) {
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                alpha = (effectiveAlpha * 255).roundToInt().coerceIn(0, 255)
+            }
+            Canvas(outBmp).drawBitmap(work, 0f, 0f, paint)
+            work.recycle()
+        }
+    }
+
     private fun renderOverlayClip(
         canvas: Canvas,
         c: ClipRecord,
@@ -461,11 +518,58 @@ class Renderer(
         scaleToCanvas: Float,
         draft: Boolean,
     ) {
-        if (c.kind == ClipKind.TEXT) {
-            drawTextClip(canvas, c, time, outW, outH, scaleToCanvas)
-            return
+        when (c.kind) {
+            ClipKind.TEXT -> drawTextClip(canvas, c, time, outW, outH, scaleToCanvas)
+            ClipKind.STICKER -> drawStickerClip(canvas, c, time, outW, outH, scaleToCanvas)
+            else -> drawClipTransformed(canvas, c, time, outW, outH, scaleToCanvas, draft)
         }
-        drawClipTransformed(canvas, c, time, outW, outH, scaleToCanvas, draft)
+    }
+
+    private fun drawStickerClip(
+        canvas: Canvas,
+        c: ClipRecord,
+        time: Long,
+        outW: Int,
+        outH: Int,
+        scaleToCanvas: Float,
+    ) {
+        val relTicks = (time - c.start).coerceAtLeast(0L)
+        val eff = TimelineEdits.effectiveTransformAt(snapshot, c, relTicks)
+        if (eff.opacity <= 0.001) return
+        val anim = PresetsCatalog.computeClipAnimation(
+            animIn = c.animIn,
+            animInDuration = c.animInDuration,
+            animOut = c.animOut,
+            animOutDuration = c.animOutDuration,
+            relTimeTicks = relTicks,
+            clipDurationTicks = c.duration,
+        )
+        val effectiveAlpha = (eff.opacity.coerceIn(0.0, 1.0) * anim.alpha).coerceIn(0.0, 1.0)
+        if (effectiveAlpha <= 0.001) return
+
+        val (baseW, baseH) = TimelineEdits.baseClipBox(snapshot, c)
+        val sizePx = (min(baseW, baseH) * scaleToCanvas).toFloat().coerceAtLeast(12f)
+        val cx = (eff.posX * scaleToCanvas).toFloat() + anim.offsetXFrac * outW
+        val cy = (eff.posY * scaleToCanvas).toFloat() + anim.offsetYFrac * outH
+
+        val layerSave = if (effectiveAlpha < 0.995 || c.blendMode != BlendModeKind.NORMAL) {
+            val layerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                alpha = (effectiveAlpha * 255).roundToInt()
+                PixelEffects.applyBlendMode(this, c.blendMode)
+            }
+            canvas.saveLayer(0f, 0f, outW.toFloat(), outH.toFloat(), layerPaint)
+        } else {
+            canvas.save()
+        }
+        canvas.translate(cx, cy)
+        canvas.rotate(eff.rotation.toFloat() + anim.rotationDeg)
+        val totalScale = eff.scale * anim.scale
+        canvas.scale(
+            (totalScale * if (c.mirrored) -1.0 else 1.0).toFloat(),
+            (totalScale * if (c.flipped) -1.0 else 1.0).toFloat(),
+        )
+        StickerCatalog.drawSticker(canvas, c.stickerId, c.stickerColor.toInt(), sizePx)
+        canvas.restoreToCount(layerSave)
     }
 
     private fun drawClipTransformed(

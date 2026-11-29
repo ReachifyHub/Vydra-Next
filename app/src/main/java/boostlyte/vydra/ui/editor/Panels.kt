@@ -103,10 +103,14 @@ fun EditorPanel(ed: EditorController, panel: Panel, modifier: Modifier = Modifie
         Panel.Captions -> CaptionsPanel(ed, close, modifier)
         Panel.AutoAssemble -> AutoAssemblePanel(ed, close, modifier)
         is Panel.Speech -> SpeechPanel(ed, panel, close, modifier)
+        is Panel.StickerPicker -> StickerPickerPanel(ed, panel, close, modifier)
+        Panel.Beats -> clip?.let { BeatsPanel(ed, it, close, modifier) }
+        Panel.Sfx -> SfxPanel(ed, close, modifier)
+        Panel.VoiceFx -> clip?.let { VoiceFxPanel(ed, it, close, modifier) }
         is Panel.TextInput -> {}
     }
     // a panel whose clip went away closes
-    val standalone = panel is Panel.Transitions || panel == Panel.AspectRatio || panel == Panel.Canvas || panel == Panel.Voiceover || panel is Panel.TextInput || panel == Panel.Captions || panel == Panel.AutoAssemble || panel is Panel.Speech
+    val standalone = panel is Panel.Transitions || panel == Panel.AspectRatio || panel == Panel.Canvas || panel == Panel.Voiceover || panel is Panel.TextInput || panel == Panel.Captions || panel == Panel.AutoAssemble || panel is Panel.Speech || panel is Panel.StickerPicker || panel == Panel.Sfx
     if (clip == null && !standalone) {
         LaunchedEffect(Unit) { ed.panel = null }
     }

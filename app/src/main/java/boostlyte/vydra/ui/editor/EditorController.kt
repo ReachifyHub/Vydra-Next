@@ -19,6 +19,9 @@ import boostlyte.vydra.cloud.UserProfile
 import boostlyte.vydra.cloud.VoiceCatalogResult
 import boostlyte.vydra.cloud.VoicePreviewResult
 import boostlyte.vydra.core.AdjustSettings
+import boostlyte.vydra.core.AudioEqSettings
+import boostlyte.vydra.core.BeatDetector
+import boostlyte.vydra.core.BuiltInSfxCatalog
 import boostlyte.vydra.core.AutoAssemblePreview
 import boostlyte.vydra.core.AutoAssembleResult
 import boostlyte.vydra.core.BlendModeKind
@@ -91,6 +94,11 @@ sealed interface Panel {
     data object AutoAssemble : Panel
     /** Text to speech: new speech ([clip] empty) or saying a speech clip again. */
     data class Speech(val clip: ULong?) : Panel
+    /** Stickers & shapes: new sticker ([clip] empty) or editing one. */
+    data class StickerPicker(val clip: ULong?) : Panel
+    data object Beats : Panel
+    data object Sfx : Panel
+    data object VoiceFx : Panel
 }
 
 /** The tool bar's submenus. */
@@ -789,6 +797,112 @@ class EditorController(
     fun setCanvasBg(bg: CanvasBgSettings, merge: Boolean) = quickEdit { setCanvasBg(bg, merge) }
     fun setClipAnimation(isIn: Boolean, animId: String, durationTicks: Long, merge: Boolean, all: Boolean = false) =
         withSelected { c -> quickEdit { setClipAnimation(c.id, isIn, animId, durationTicks, merge, all) } }
+
+    fun addSticker(stickerId: String, color: UInt? = null) {
+        stop()
+        scope.launch {
+            try {
+                val cid = engine.command { addSticker(stickerId, color) }
+                refresh()
+                panel = Panel.StickerPicker(cid)
+            } catch (e: Exception) {
+                host.tell(e.userMessage)
+            }
+        }
+    }
+
+    fun setSticker(clip: ULong, stickerId: String, color: UInt) = quickEdit { setSticker(clip, stickerId, color) }
+
+    fun addAdjustmentClip() {
+        stop()
+        scope.launch {
+            try {
+                engine.command { addAdjustmentClip() }
+                refresh()
+                panel = Panel.Adjust
+            } catch (e: Exception) {
+                host.tell(e.userMessage)
+            }
+        }
+    }
+
+    fun toggleBeatMarker() = withSelected { c -> edit { toggleBeatMarker(c.id, playhead) } }
+    fun clearBeatMarkers() = withSelected { c -> edit { clearBeatMarkers(c.id) } }
+    fun jumpBeatMarker(next: Boolean) {
+        val c = selectedClip ?: return
+        if (c.beatMarkers.isEmpty()) return
+        val rel = (playhead - c.start).coerceIn(0L, c.duration)
+        val tol = (frameTicks * 2).coerceAtLeast(1L)
+        val target = if (next) {
+            c.beatMarkers.firstOrNull { it > rel + tol } ?: c.beatMarkers.first()
+        } else {
+            c.beatMarkers.lastOrNull { it < rel - tol } ?: c.beatMarkers.last()
+        }
+        seek(c.start + target, draft = false)
+    }
+
+    var detectingBeats by mutableStateOf(false)
+        private set
+
+    fun autoDetectBeats() {
+        val c = selectedClip ?: return
+        if (detectingBeats || c.path.isBlank()) return
+        stop()
+        detectingBeats = true
+        scope.launch {
+            try {
+                val markers = withContext(Dispatchers.IO) {
+                    BeatDetector.detectBeatOffsets(
+                        path = c.path,
+                        sampleRate = 48_000,
+                        clipDurationTicks = c.duration,
+                        sourceInTicks = c.sourceIn,
+                        uniformSpeed = c.speed,
+                        speedCurve = c.speedCurve,
+                    )
+                }
+                if (markers.isEmpty()) {
+                    host.tell("No clear beats detected in this audio.")
+                } else {
+                    engine.command { setBeatMarkers(c.id, markers) }
+                    refresh()
+                    host.tell("Added ${markers.size} beat markers.")
+                }
+            } catch (e: Exception) {
+                host.tell(e.userMessage)
+            } finally {
+                detectingBeats = false
+            }
+        }
+    }
+
+    fun setAudioEffect(effect: AudioEqSettings, merge: Boolean, all: Boolean = false) =
+        withSelected { c -> quickEdit { setAudioEffect(c.id, effect, merge, all) } }
+
+    fun addBuiltInSfx(sfxId: String) {
+        stop()
+        scope.launch {
+            try {
+                val sfxDir = File(project.mediaDir, "sfx")
+                val wavFile = withContext(Dispatchers.IO) {
+                    BuiltInSfxCatalog.ensureSfxWav(sfxId, sfxDir)
+                }
+                val def = BuiltInSfxCatalog.find(sfxId)
+                engine.command {
+                    val ids = addAudio(listOf(wavFile.absolutePath))
+                    ids.lastOrNull()?.let { select(it) }
+                }
+                withContext(Dispatchers.IO) {
+                    boostlyte.vydra.core.RenderCaches.prewarmAudio(listOf(wavFile.absolutePath), 48_000)
+                }
+                refresh()
+                save()
+                if (def != null) host.tell("Added ${def.name}")
+            } catch (e: Exception) {
+                host.tell(e.userMessage)
+            }
+        }
+    }
 
     /** Put a transition on a cut (none for a blank [preset]) and play it. */
     fun setTransition(from: ULong?, to: ULong?, preset: String, seconds: Double, all: Boolean = false) {

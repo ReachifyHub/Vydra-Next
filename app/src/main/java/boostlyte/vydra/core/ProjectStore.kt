@@ -70,6 +70,10 @@ data class ClipRecord(
     var mask: MaskSettings = MaskSettings(),
     var blendMode: BlendModeKind = BlendModeKind.NORMAL,
     var chromaKey: ChromaKeySettings = ChromaKeySettings(),
+    var stickerId: String = "",
+    var stickerColor: UInt = 0xFFFD6C32u,
+    val beatMarkers: MutableList<Long> = mutableListOf(),
+    var audioEffect: AudioEqSettings = AudioEqSettings(),
 ) {
     val end: Long get() = start + duration
 
@@ -81,6 +85,8 @@ data class ClipRecord(
         speedCurve = speedCurve.toMutableList(),
         mask = mask.copy(),
         chromaKey = chromaKey.copy(),
+        beatMarkers = beatMarkers.toMutableList(),
+        audioEffect = audioEffect.copy(),
     )
 }
 
@@ -377,7 +383,13 @@ class ProjectStore {
             ClipKind.AUDIO -> item?.speech?.text.orEmpty()
             else -> ""
         }
-        val mediaDur = if (item?.kind == ClipKind.IMAGE || item?.kind == ClipKind.BLANK || item?.kind == ClipKind.TEXT) 0L else (item?.durationTicks ?: 0L)
+        val mediaDur = if (
+            item?.kind == ClipKind.IMAGE ||
+            item?.kind == ClipKind.BLANK ||
+            item?.kind == ClipKind.TEXT ||
+            item?.kind == ClipKind.STICKER ||
+            item?.kind == ClipKind.ADJUSTMENT
+        ) 0L else (item?.durationTicks ?: 0L)
         val hasAudio = !missing && (isAudioLane || (item?.hasAudio == true))
         return ClipInfo(
             id = c.id.toULong(),
@@ -422,6 +434,10 @@ class ProjectStore {
             mask = c.mask,
             blendMode = c.blendMode,
             chromaKey = c.chromaKey,
+            stickerId = c.stickerId,
+            stickerColor = c.stickerColor,
+            beatMarkers = c.beatMarkers.toList(),
+            audioEffect = c.audioEffect,
         )
     }
 
@@ -778,6 +794,25 @@ class ProjectStore {
                         .put("spill", c.chromaKey.spill),
                 )
             }
+            if (c.stickerId.isNotEmpty()) {
+                j.put("stickerId", c.stickerId)
+                j.put("stickerColor", c.stickerColor.toLong())
+            }
+            if (c.beatMarkers.isNotEmpty()) {
+                val bmArr = JSONArray()
+                for (b in c.beatMarkers) bmArr.put(b)
+                j.put("beatMarkers", bmArr)
+            }
+            if (c.audioEffect.isActive) {
+                j.put(
+                    "audioEffect",
+                    JSONObject()
+                        .put("preset", c.audioEffect.preset.name)
+                        .put("bass", c.audioEffect.bassDb)
+                        .put("mid", c.audioEffect.midDb)
+                        .put("treble", c.audioEffect.trebleDb),
+                )
+            }
             return j
         }
 
@@ -1031,6 +1066,27 @@ class ProjectStore {
                         spill = jc.optDouble("spill", 0.35).coerceIn(0.0, 1.0),
                     )
                 } ?: ChromaKeySettings(),
+                stickerId = j.optString("stickerId", ""),
+                stickerColor = j.optLong("stickerColor", 0xFFFD6C32L).toUInt(),
+                beatMarkers = mutableListOf<Long>().apply {
+                    val arr = j.optJSONArray("beatMarkers")
+                    if (arr != null) {
+                        for (k in 0 until arr.length()) {
+                            val b = arr.optLong(k, -1L)
+                            if (b >= 0L) add(b)
+                        }
+                        sort()
+                    }
+                },
+                audioEffect = j.optJSONObject("audioEffect")?.let { ja ->
+                    val preset = runCatching { VoiceEffectPreset.valueOf(ja.optString("preset", "NONE")) }.getOrDefault(VoiceEffectPreset.NONE)
+                    AudioEqSettings(
+                        preset = preset,
+                        bassDb = ja.optDouble("bass", 0.0).coerceIn(-12.0, 12.0),
+                        midDb = ja.optDouble("mid", 0.0).coerceIn(-12.0, 12.0),
+                        trebleDb = ja.optDouble("treble", 0.0).coerceIn(-12.0, 12.0),
+                    )
+                } ?: AudioEqSettings(),
             )
         }
     }

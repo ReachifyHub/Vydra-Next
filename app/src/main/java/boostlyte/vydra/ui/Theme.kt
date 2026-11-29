@@ -91,6 +91,10 @@ object Fc {
     val TextClipSelected = ClipColors(Color(0xFF660978), Color(0xFF660978), Color(0xFFF8BFFF))
     val CaptionClip = ClipColors(Color(0xFF4A3A00), Color(0xFF5C4A00), Color(0xFFFFE08A))
     val CaptionClipSelected = ClipColors(Color(0xFF5E4C00), Color(0xFF5E4C00), Color(0xFFFFEBB0))
+    val StickerClip = ClipColors(Color(0xFF4A2511), Color(0xFF6E381B), Color(0xFFFFC19E))
+    val StickerClipSelected = ClipColors(Color(0xFF633117), Color(0xFF633117), Color(0xFFFFD8C2))
+    val AdjustmentClip = ClipColors(Color(0xFF1F2352), Color(0xFF343B87), Color(0xFFB4BFFF))
+    val AdjustmentClipSelected = ClipColors(Color(0xFF2B3070), Color(0xFF2B3070), Color(0xFFD0D7FF))
     val MissingClip = ClipColors(Color(0xFF5F1F0C), Color(0xFF5F1F0C), Color(0xFFFA8035))
     val RecordingClip = ClipColors(Recording, Color(0xFFB71C1C), Color(0xFFEBEBEB))
 

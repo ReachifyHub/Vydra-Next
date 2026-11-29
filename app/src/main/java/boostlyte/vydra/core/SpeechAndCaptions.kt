@@ -239,6 +239,7 @@ object SpeechAndCaptions {
                 kotlin.math.abs(c.speed - 1.0) < 0.01 &&
                 c.speedCurve.isEmpty() &&
                 c.denoise <= 0.005 &&
+                !c.audioEffect.isActive &&
                 c.fadeIn == 0L &&
                 c.fadeOut == 0L &&
                 (item.durationTicks <= 0L || c.duration >= item.durationTicks - frameTol)
