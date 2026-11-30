@@ -205,4 +205,43 @@ class Tier2ToolsTest {
         assertEquals(0xFF38BDF8u, rLook.highlightColor)
         assertEquals(CaptionPosition.MIDDLE, rLook.position)
     }
+
+    @Test
+    fun hitTestOverlayRespectsLanePriorityAndRotatedBounds() {
+        val store = ProjectStore().apply { snapshot = newEmpty("HitTest", 1080, 1920, 30) }
+        val lowerLane = VideoLaneRecord(id = 2L).also { store.snapshot.videoLanes.add(it) }
+        val upperLane = VideoLaneRecord(id = 3L).also { store.snapshot.videoLanes.add(it) }
+        lowerLane.clips += ClipRecord(
+            id = 101L,
+            itemId = 0L,
+            kind = ClipKind.STICKER,
+            start = 0L,
+            duration = 4L * TPS,
+            name = "Lower",
+            stickerId = "star",
+            posX = 540.0,
+            posY = 960.0,
+            scale = 1.0,
+            rotation = 0.0,
+        )
+        upperLane.clips += ClipRecord(
+            id = 102L,
+            itemId = 0L,
+            kind = ClipKind.STICKER,
+            start = 0L,
+            duration = 4L * TPS,
+            name = "Upper",
+            stickerId = "heart",
+            posX = 560.0,
+            posY = 960.0,
+            scale = 1.0,
+            rotation = 45.0,
+        )
+
+        val topHit = TimelineEdits.hitTestOverlay(store, TPS, 560.0, 960.0, padPx = 0.0)
+        assertEquals(102L, topHit?.first)
+
+        val miss = TimelineEdits.hitTestOverlay(store, TPS, 50.0, 50.0, padPx = 0.0)
+        assertEquals(null, miss)
+    }
 }

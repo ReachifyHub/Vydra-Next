@@ -146,7 +146,6 @@ private fun clipTools(ed: EditorController, c: ClipInfo): List<Tool> {
     val replace = Tool("editor_tool_replace", "Replace", LucideIcons.Replace.glyph()) { ed.replaceSelected() }
     val onMain = ed.isMain(c.id)
     val picture = listOfNotNull(
-        Tool("editor_tool_keyframes", "Keyframe", Glyphs.keyframe(filled = c.visualKeyframes.isNotEmpty()), active = ed.panel == Panel.Keyframes) { ed.panel = Panel.Keyframes },
         Tool("editor_tool_adjust", "Adjust", LucideIcons.SlidersHorizontal.glyph()) { ed.panel = Panel.Adjust },
         Tool("editor_tool_filters", "Filters", LucideIcons.SwatchBook.glyph()) { ed.panel = Panel.Filters },
         if (onMain) Tool("editor_tool_effects", "Effects", LucideIcons.WandSparkles.glyph()) { ed.panel = Panel.Effects } else null,
@@ -167,14 +166,12 @@ private fun clipTools(ed: EditorController, c: ClipInfo): List<Tool> {
         ClipKind.TEXT -> listOf(
             Tool("editor_tool_edit_text", "Edit text", LucideIcons.Keyboard.glyph()) { ed.panel = Panel.TextInput(c.id) },
             Tool("editor_tool_style", "Style", LucideIcons.Paintbrush.glyph()) { ed.panel = Panel.TextStyle },
-            Tool("editor_tool_keyframes", "Keyframe", Glyphs.keyframe(filled = c.visualKeyframes.isNotEmpty()), active = ed.panel == Panel.Keyframes) { ed.panel = Panel.Keyframes },
             Tool("editor_tool_animation", "Animation", LucideIcons.Sparkles.glyph()) { ed.panel = Panel.Animation },
             Tool("editor_tool_opacity", "Opacity", Glyphs.Checker) { ed.panel = Panel.Opacity },
             split, delete, duplicate,
         )
         ClipKind.STICKER -> listOf(
             Tool("editor_tool_edit_sticker", "Sticker", LucideIcons.Smile.glyph(), active = ed.panel is Panel.StickerPicker) { ed.panel = Panel.StickerPicker(c.id) },
-            Tool("editor_tool_keyframes", "Keyframe", Glyphs.keyframe(filled = c.visualKeyframes.isNotEmpty()), active = ed.panel == Panel.Keyframes) { ed.panel = Panel.Keyframes },
             Tool("editor_tool_blend", "Blend", LucideIcons.Blend.glyph(), active = ed.panel == Panel.Blend || c.blendMode != boostlyte.vydra.core.BlendModeKind.NORMAL) { ed.panel = Panel.Blend },
             Tool("editor_tool_animation", "Animation", LucideIcons.Sparkles.glyph()) { ed.panel = Panel.Animation },
             Tool("editor_tool_opacity", "Opacity", Glyphs.Checker) { ed.panel = Panel.Opacity },

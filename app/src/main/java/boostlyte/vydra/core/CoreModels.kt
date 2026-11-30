@@ -12,10 +12,12 @@ fun initLogging() {
 
 fun trimMemory() {
     RenderCaches.trimAll()
+    OfflineKokoroTts.trimMemory()
 }
 
 fun trimMemoryLight() {
     RenderCaches.trimForForegroundPressure()
+    OfflineKokoroTts.trimMemory()
 }
 
 fun frameSizeFor(num: UInt, den: UInt): List<UInt> {
@@ -390,6 +392,7 @@ data class ModelFile(
     val url: String,
     val sha256: String,
     val size: ULong,
+    val extract: Boolean = false,
 )
 
 data class ModelPackage(

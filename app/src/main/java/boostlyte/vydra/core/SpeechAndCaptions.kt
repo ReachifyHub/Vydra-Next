@@ -107,6 +107,131 @@ fun speechModels(): List<ModelPackage> {
     }
 }
 
+object KokoroModelFiles {
+    const val FAST_MODEL_ID = "kokoro-int8-en-v0_19"
+    const val MODEL_ID = FAST_MODEL_ID
+    const val QUALITY_MODEL_ID = "kokoro-multi-lang-v1_0"
+
+    const val FAST_ARCHIVE_NAME = "kokoro-int8-en-v0_19.tar.bz2"
+    const val FAST_ARCHIVE_URL =
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2"
+    const val FAST_ARCHIVE_SHA256 =
+        "c9f0dd393615805b0bab050c340834d5e684e732aec91c0e860cd30e982c08bd"
+    const val FAST_ARCHIVE_APPROX_SIZE_BYTES = 108_000_000uL
+
+    const val QUALITY_ARCHIVE_NAME = "kokoro-multi-lang-v1_0.tar.bz2"
+    const val QUALITY_ARCHIVE_URL =
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2"
+    const val QUALITY_ARCHIVE_SHA256 =
+        "c133d26353d776da730870dac7da07dbfc9a5e3bc80cc5e8e83ab6e823be7046," +
+            "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4"
+    const val QUALITY_ARCHIVE_APPROX_SIZE_BYTES = 349_000_000uL
+
+    const val MARKER_FILE = ".extracted"
+
+    val ALL_MODEL_IDS = setOf(FAST_MODEL_ID, QUALITY_MODEL_ID)
+
+    fun resolveModelDir(pkgDir: File): File? {
+        val dirName = pkgDir.name
+        val candidates = listOf(
+            pkgDir,
+            File(pkgDir, dirName),
+            File(pkgDir, FAST_MODEL_ID),
+            File(pkgDir, QUALITY_MODEL_ID),
+        ).distinctBy { it.absolutePath }
+        for (dir in candidates) {
+            val hasModel = File(dir, "model.int8.onnx").isFile || File(dir, "model.onnx").isFile
+            val hasVoices = File(dir, "voices.bin").isFile
+            val hasTokens = File(dir, "tokens.txt").isFile
+            val hasEspeak = File(dir, "espeak-ng-data").isDirectory
+            if (hasModel && hasVoices && hasTokens && hasEspeak) return dir
+        }
+        return null
+    }
+
+    fun resolveOnnxFile(modelDir: File): File? =
+        File(modelDir, "model.int8.onnx").takeIf { it.isFile }
+            ?: File(modelDir, "model.onnx").takeIf { it.isFile }
+
+    fun resolveLexiconPaths(modelDir: File): String {
+        val lexicons = listOf("lexicon-us-en.txt", "lexicon-gb-en.txt")
+            .map { File(modelDir, it) }
+            .filter { it.isFile }
+            .map { it.absolutePath }
+        return lexicons.joinToString(",")
+    }
+
+    fun isInstalled(pkgDir: File): Boolean =
+        File(pkgDir, MARKER_FILE).isFile && resolveModelDir(pkgDir) != null
+
+    fun directorySizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        if (dir.isFile) return dir.length()
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+}
+
+fun kokoroModels(): List<ModelPackage> {
+    val root = SpeechRuntime.dataRootDir.ifBlank {
+        SpeechRuntime.appContext?.filesDir?.absolutePath ?: "/data/local/tmp/vydra"
+    }
+    data class KokoroSpec(
+        val id: String,
+        val name: String,
+        val description: String,
+        val archiveName: String,
+        val url: String,
+        val sha256: String,
+        val size: ULong,
+    )
+    val specs = listOf(
+        KokoroSpec(
+            id = KokoroModelFiles.FAST_MODEL_ID,
+            name = "Kokoro Fast (INT8 v0.19)",
+            description = "11 natural English voices (~103 MB). Fast & memory-safe on 2GB RAM devices.",
+            archiveName = KokoroModelFiles.FAST_ARCHIVE_NAME,
+            url = KokoroModelFiles.FAST_ARCHIVE_URL,
+            sha256 = KokoroModelFiles.FAST_ARCHIVE_SHA256,
+            size = KokoroModelFiles.FAST_ARCHIVE_APPROX_SIZE_BYTES,
+        ),
+        KokoroSpec(
+            id = KokoroModelFiles.QUALITY_MODEL_ID,
+            name = "Kokoro Studio Pro (FP32 v1.0)",
+            description = "28 studio US/UK voices + pronunciation lexicons (~349 MB). Best YouTube quality.",
+            archiveName = KokoroModelFiles.QUALITY_ARCHIVE_NAME,
+            url = KokoroModelFiles.QUALITY_ARCHIVE_URL,
+            sha256 = KokoroModelFiles.QUALITY_ARCHIVE_SHA256,
+            size = KokoroModelFiles.QUALITY_ARCHIVE_APPROX_SIZE_BYTES,
+        ),
+    )
+    return specs.map { spec ->
+        val dir = File(root, "models/${spec.id}")
+        val files = listOf(
+            ModelFile(
+                name = spec.archiveName,
+                url = spec.url,
+                sha256 = spec.sha256,
+                size = spec.size,
+                extract = true,
+            ),
+        )
+        val installed = KokoroModelFiles.isInstalled(dir)
+        val total = files.sumOf { it.size }
+        ModelPackage(
+            id = spec.id,
+            name = spec.name,
+            description = spec.description,
+            size = total,
+            missing = if (installed) 0uL else total,
+            installed = installed,
+            license = "Apache-2.0",
+            source = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+            dir = dir.absolutePath,
+            files = files,
+        )
+    }
+}
+
 object SpeechAndCaptions {
     fun addSpeechFile(store: ProjectStore, filePath: String, settings: SpeechSettings): Long {
         val text = settings.text.trim()

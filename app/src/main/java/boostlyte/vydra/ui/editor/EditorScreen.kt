@@ -56,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -254,6 +255,15 @@ private fun TopBar(ed: EditorController, sideBySide: Boolean) {
         Spacer(Modifier.weight(1f))
         if (sideBySide) {
             val st = ed.status
+            val kf = ed.keyframeButtonState()
+            FcIconButton(
+                glyph = Glyphs.keyframe(filled = kf.active),
+                description = if (kf.active) "Remove keyframe" else "Add keyframe",
+                onClick = { ed.toggleKeyframeAtPlayhead() },
+                enabled = kf.enabled,
+                tint = if (kf.active) Fc.AccentLight else Fc.Icon,
+                modifier = Modifier.testTag("editor_top_bar_keyframe_button"),
+            )
             FcIconButton(LucideIcons.Undo2.glyph(), "Undo", { ed.undo() }, enabled = st?.canUndo == true, modifier = Modifier.testTag("editor_top_bar_undo_button"))
             FcIconButton(LucideIcons.Redo2.glyph(), "Redo", { ed.redo() }, enabled = st?.canRedo == true, modifier = Modifier.testTag("editor_top_bar_redo_button"))
             Spacer(Modifier.width(8.dp))
@@ -275,6 +285,7 @@ private fun TopBar(ed: EditorController, sideBySide: Boolean) {
 @Composable
 private fun TransportRow(ed: EditorController, onResize: (Float) -> Unit) {
     val st = ed.status
+    val kf = ed.keyframeButtonState()
     Row(Modifier.fillMaxWidth().height(FcSize.Transport).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             Modifier
@@ -292,10 +303,38 @@ private fun TransportRow(ed: EditorController, onResize: (Float) -> Unit) {
         FcIconButton(if (ed.playing) Glyphs.Pause else Glyphs.Play, if (ed.playing) "Pause" else "Play", { ed.togglePlay() }, enabled = has, size = 36.dp, iconSize = 22.dp, modifier = Modifier.testTag("editor_play_button"))
         FcIconButton(Glyphs.StepForward, "Next frame", { ed.step(1) }, enabled = has, size = 36.dp, iconSize = 22.dp, modifier = Modifier.testTag("editor_next_frame_button"))
         Spacer(Modifier.weight(1f))
+        FcIconButton(
+            glyph = Glyphs.keyframe(filled = kf.active),
+            description = if (kf.active) "Remove keyframe" else "Add keyframe",
+            onClick = { ed.toggleKeyframeAtPlayhead() },
+            enabled = kf.enabled,
+            size = 36.dp,
+            iconSize = 20.dp,
+            tint = if (kf.active) Fc.AccentLight else Fc.Icon,
+            modifier = Modifier.testTag("editor_keyframe_button"),
+        )
         FcIconButton(LucideIcons.Undo2.glyph(), "Undo", { ed.undo() }, enabled = st?.canUndo == true, size = 36.dp, iconSize = 22.dp, modifier = Modifier.testTag("editor_undo_button"))
         FcIconButton(LucideIcons.Redo2.glyph(), "Redo", { ed.redo() }, enabled = st?.canRedo == true, size = 36.dp, iconSize = 22.dp, modifier = Modifier.testTag("editor_redo_button"))
         Spacer(Modifier.width(4.dp))
     }
+}
+
+private fun pointInsidePlacement(
+    frameX: Double,
+    frameY: Double,
+    pl: Placement,
+    padFramePx: Double,
+): Boolean {
+    val dx = frameX - pl.x
+    val dy = frameY - pl.y
+    val rad = Math.toRadians(-pl.rotation)
+    val c = cos(rad)
+    val s = sin(rad)
+    val lx = dx * c - dy * s
+    val ly = dx * s + dy * c
+    val hw = (pl.width * pl.scale) / 2.0 + padFramePx
+    val hh = (pl.height * pl.scale) / 2.0 + padFramePx
+    return abs(lx) <= hw && abs(ly) <= hh
 }
 
 /** The program monitor: the picture at the playhead, and the selected item's frame to move it by. */
@@ -304,14 +343,27 @@ private fun Preview(ed: EditorController, modifier: Modifier) {
     val t = ed.timeline
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
     val sel = ed.selectedClip
     val movable = sel != null && sel.kind != ClipKind.AUDIO && sel.kind != ClipKind.MISSING && sel.kind != ClipKind.ADJUSTMENT && ed.panel !is Panel.TextInput
-    val insideClip = sel != null && ed.playhead >= sel.start && ed.playhead <= sel.start + sel.duration
     var placement by remember { mutableStateOf<Placement?>(null) }
-    LaunchedEffect(sel?.id, t?.revision, if (sel?.visualKeyframes?.isNotEmpty() == true) ed.playhead else 0L) {
-        placement = if (movable) ed.placementOf(sel.id) else null
+    var overlayHits by remember { mutableStateOf<List<Pair<ULong, Placement>>>(emptyList()) }
+    var isDraggingOverlay by remember { mutableStateOf(false) }
+    var snapGuideX by remember { mutableStateOf(false) }
+    var snapGuideY by remember { mutableStateOf(false) }
+
+    LaunchedEffect(sel?.id, movable, t?.revision, ed.playhead) {
+        if (!isDraggingOverlay) {
+            placement = if (movable && sel != null) ed.placementOf(sel.id) else null
+            overlayHits = if (ed.panel !is Panel.TextInput) ed.overlayPlacementsAtPlayhead() else emptyList()
+        }
     }
+
+    val latestSel by rememberUpdatedState(sel)
+    val latestMovable by rememberUpdatedState(movable)
+    val latestPlacement by rememberUpdatedState(placement)
+    val latestOverlayHits by rememberUpdatedState(overlayHits)
+    val latestTimeline by rememberUpdatedState(t)
+
     BoxWithConstraints(modifier.background(Fc.Black).testTag("editor_player_area"), contentAlignment = Alignment.Center) {
         val aspect = if (t != null && t.height.toInt() > 0) t.width.toFloat() / t.height.toFloat() else 9f / 16f
         // an empty project shows the whole monitor; otherwise the frame, fitted
@@ -324,49 +376,142 @@ private fun Preview(ed: EditorController, modifier: Modifier) {
             Modifier
                 .size(boxW, boxH)
                 .border(1.dp, Fc.Raised)
-                .pointerInput(sel?.id, movable, t?.width, t?.height) {
-                    val frameW = t?.width?.toFloat() ?: return@pointerInput
-                    val k = size.width / frameW // screen px per frame px
+                .pointerInput(t?.width, t?.height) {
                     awaitEachGesture {
+                        val timelineNow = latestTimeline ?: return@awaitEachGesture
+                        val frameW = timelineNow.width.toFloat().coerceAtLeast(1f)
+                        val frameH = timelineNow.height.toFloat().coerceAtLeast(1f)
+                        val k = (size.width / frameW).coerceAtLeast(1e-4f) // screen px per frame px
+
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        val downFx = (down.position.x / k).toDouble()
+                        val downFy = (down.position.y / k).toDouble()
+                        val padFramePx = (with(density) { 24.dp.toPx() } / k).toDouble()
+
+                        var activeClipId: ULong? = null
+                        var rawP: Placement? = null
+                        var tappedToSelect = false
+
+                        val curSel = latestSel
+                        val curMovable = latestMovable
+                        val curPl = latestPlacement
+                        val insideSelected = curMovable && curSel != null && curPl != null &&
+                            pointInsidePlacement(downFx, downFy, curPl, padFramePx)
+
+                        if (insideSelected && curSel != null && curPl != null) {
+                            activeClipId = curSel.id
+                            rawP = curPl
+                        } else {
+                            val hit = if (ed.panel !is Panel.TextInput) {
+                                latestOverlayHits.firstOrNull { (_, pl) ->
+                                    pointInsidePlacement(downFx, downFy, pl, padFramePx)
+                                }
+                            } else {
+                                null
+                            }
+                            if (hit != null) {
+                                activeClipId = hit.first
+                                rawP = hit.second
+                                placement = hit.second
+                                if (curSel?.id != hit.first) {
+                                    tappedToSelect = true
+                                    ed.select(hit.first)
+                                }
+                            } else if (curMovable && curSel != null && curPl != null) {
+                                activeClipId = curSel.id
+                                rawP = curPl
+                            }
+                        }
+
                         var moved = false
-                        var p = placement
                         var snapState = 0
+                        var prevPressedCount = 1
+                        var lastSent: Placement? = null
+
                         while (true) {
                             val ev = awaitPointerEvent()
-                            val pressed = ev.changes.any { it.pressed }
-                            if (!pressed) break
+                            val pressedCount = ev.changes.count { it.pressed }
+                            if (pressedCount == 0) break
+
+                            // Ignore centroid/zoom jumps on the exact frame a finger lands or lifts
+                            if (pressedCount != prevPressedCount) {
+                                prevPressedCount = pressedCount
+                                if (moved) ev.changes.forEach { it.consume() }
+                                continue
+                            }
+
                             val pan = ev.calculatePan()
                             val zoom = ev.calculateZoom()
                             val rot = ev.calculateRotation()
-                            if (!moved && (pan.getDistance() > viewConfiguration.touchSlop / 4 || zoom != 1f || rot != 0f) && ev.changes.any { it.positionChanged() }) moved = true
-                            if (moved && movable && p != null && sel != null) {
-                                var nx = p.x + pan.x / k
-                                var ny = p.y + pan.y / k
-                                var nr = p.rotation + rot
-                                val ns = p.scale * zoom
-                                // snapping: centre to 0/50/100 % of the frame, rotation to 45°
+                            val slop = viewConfiguration.touchSlop * 0.6f
+                            if (!moved && (pressedCount > 1 || pan.getDistance() > slop) && ev.changes.any { it.positionChanged() }) {
+                                moved = true
+                                if (activeClipId != null && rawP != null) {
+                                    isDraggingOverlay = true
+                                }
+                            }
+
+                            val p = rawP
+                            val clipId = activeClipId
+                            if (moved && clipId != null && p != null) {
+                                val nxRaw = p.x + pan.x / k
+                                val nyRaw = p.y + pan.y / k
+                                val ns = (p.scale * zoom).coerceIn(0.15, 8.0)
+                                val nrRaw = p.rotation + rot
+                                rawP = Placement(x = nxRaw, y = nyRaw, width = p.width, height = p.height, scale = ns, rotation = nrRaw)
+
                                 val fw = frameW.toDouble()
-                                val fh = (t?.height?.toFloat() ?: 1f).toDouble()
+                                val fh = frameH.toDouble()
+                                var nx = nxRaw
+                                var ny = nyRaw
+                                var nr = nrRaw
                                 var snapped = 0
-                                for (gx in doubleArrayOf(0.0, fw / 2, fw)) if (abs(nx - gx) < fw * 0.02) { nx = gx; snapped = snapped or 1 }
-                                for (gy in doubleArrayOf(0.0, fh / 2, fh)) if (abs(ny - gy) < fh * 0.02) { ny = gy; snapped = snapped or 2 }
-                                val r45 = Math.round(nr / 45.0) * 45.0
-                                if (abs(nr - r45) < 5.0) { nr = r45; snapped = snapped or 4 }
+                                val cxSnap = abs(nx - fw / 2.0) < fw * 0.018
+                                if (cxSnap) {
+                                    nx = fw / 2.0
+                                    snapped = snapped or 1
+                                }
+                                val cySnap = abs(ny - fh / 2.0) < fh * 0.018
+                                if (cySnap) {
+                                    ny = fh / 2.0
+                                    snapped = snapped or 2
+                                }
+                                if (abs(rot) > 0.01f || pressedCount > 1) {
+                                    val r45 = Math.round(nr / 45.0) * 45.0
+                                    if (abs(nr - r45) < 4.5) {
+                                        nr = r45
+                                        snapped = snapped or 4
+                                    }
+                                }
                                 if (snapped != snapState) {
-                                    if (snapped != 0) haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                    if ((snapped and snapState.inv()) != 0) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                    }
                                     snapState = snapped
                                 }
+                                snapGuideX = cxSnap
+                                snapGuideY = cySnap
+
                                 val q = Placement(x = nx, y = ny, width = p.width, height = p.height, scale = ns, rotation = nr)
                                 placement = q
-                                p = Placement(x = p.x + pan.x / k, y = p.y + pan.y / k, width = p.width, height = p.height, scale = ns, rotation = p.rotation + rot)
-                                ed.setPlacement(sel.id, q, merge = true)
+                                lastSent = q
+                                ed.setPlacement(clipId, q, merge = true, commit = false)
                                 ev.changes.forEach { it.consume() }
                             } else if (moved) {
                                 ev.changes.forEach { it.consume() }
                             }
                         }
-                        if (!moved) ed.togglePlay()
+
+                        isDraggingOverlay = false
+                        snapGuideX = false
+                        snapGuideY = false
+                        val clipId = activeClipId
+                        val finalP = lastSent
+                        if (moved && clipId != null && finalP != null) {
+                            ed.commitPlacement(clipId, finalP)
+                        } else if (!moved && !tappedToSelect) {
+                            ed.togglePlay()
+                        }
                     }
                 }
                 .semantics { contentDescription = "Preview" },
@@ -391,6 +536,22 @@ private fun Preview(ed: EditorController, modifier: Modifier) {
             val pl = placement
             if (movable && pl != null && t != null) {
                 Canvas(Modifier.fillMaxSize()) {
+                    if (isDraggingOverlay && snapGuideX) {
+                        drawLine(
+                            color = Fc.AccentLight.copy(alpha = 0.85f),
+                            start = Offset(size.width / 2f, 0f),
+                            end = Offset(size.width / 2f, size.height),
+                            strokeWidth = 1.5.dp.toPx(),
+                        )
+                    }
+                    if (isDraggingOverlay && snapGuideY) {
+                        drawLine(
+                            color = Fc.AccentLight.copy(alpha = 0.85f),
+                            start = Offset(0f, size.height / 2f),
+                            end = Offset(size.width, size.height / 2f),
+                            strokeWidth = 1.5.dp.toPx(),
+                        )
+                    }
                     val k = size.width / t.width.toFloat()
                     val w = (pl.width * pl.scale * k).toFloat()
                     val h = (pl.height * pl.scale * k).toFloat()
@@ -419,33 +580,6 @@ private fun Preview(ed: EditorController, modifier: Modifier) {
                         .testTag("editor_proxy_badge"),
                 ) {
                     Text("Optimizing preview…", style = FcType.Badge, color = Fc.Title)
-                }
-            }
-        }
-        if (movable && insideClip) {
-            val rel = (ed.playhead - sel.start).coerceIn(0L, sel.duration)
-            val tol = maxOf(ed.frameTicks * 2, (boostlyte.vydra.core.TPS * 0.08).toLong())
-            val hasKf = sel.visualKeyframes.any { abs(it.timeOffsetTicks - rel) <= tol }
-            Box(Modifier.size(boxW, boxH)) {
-                Box(
-                    Modifier
-                        .align(Alignment.TopEnd)
-                        .size(48.dp)
-                        .clickable(role = Role.Button) { ed.toggleVisualKeyframe() }
-                        .testTag("preview_keyframe_button")
-                        .semantics { contentDescription = if (hasKf) "Remove keyframe" else "Add keyframe" },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(if (hasKf) Fc.Accent else Fc.Layer1.copy(alpha = 0.78f))
-                            .border(1.dp, if (hasKf) Color.White else Fc.Divider, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        boostlyte.vydra.ui.GlyphIcon(Glyphs.keyframe(filled = hasKf), Color.White, size = 16.dp)
-                    }
                 }
             }
         }

@@ -12,12 +12,8 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import boostlyte.vydra.cloud.CaptionsGenerateResult
-import boostlyte.vydra.cloud.CatalogVoice
 import boostlyte.vydra.cloud.SupabaseService
-import boostlyte.vydra.cloud.TtsGenerateResult
 import boostlyte.vydra.cloud.UserProfile
-import boostlyte.vydra.cloud.VoiceCatalogResult
-import boostlyte.vydra.cloud.VoicePreviewResult
 import boostlyte.vydra.core.AdjustSettings
 import boostlyte.vydra.core.AudioEqSettings
 import boostlyte.vydra.core.BeatDetector
@@ -36,6 +32,10 @@ import boostlyte.vydra.core.CropRect
 import boostlyte.vydra.core.LaneKind
 import boostlyte.vydra.core.MaskSettings
 import boostlyte.vydra.core.MobileSession
+import boostlyte.vydra.core.ModelPackage
+import boostlyte.vydra.core.KokoroModelTier
+import boostlyte.vydra.core.KokoroVoice
+import boostlyte.vydra.core.OfflineKokoroTts
 import boostlyte.vydra.core.Renderer
 import boostlyte.vydra.core.SessionStatus
 import boostlyte.vydra.core.SpeechAndCaptions
@@ -48,6 +48,7 @@ import boostlyte.vydra.core.TimelineInfo
 import boostlyte.vydra.core.TransitionInfo
 import boostlyte.vydra.core.VideoProxyGenerator
 import boostlyte.vydra.engine.Engine
+import boostlyte.vydra.engine.ModelDownloads
 import boostlyte.vydra.engine.ProjectEntry
 import boostlyte.vydra.engine.Projects
 import boostlyte.vydra.engine.toBitmap
@@ -208,8 +209,22 @@ class EditorController(
     private var nextBitmap = 0
     private var settleJob: Job? = null
 
+    private data class PlacementRequest(
+        val clip: ULong,
+        val p: boostlyte.vydra.core.Placement,
+        val merge: Boolean,
+        val commit: Boolean,
+        val seq: Long,
+    )
+    private val placementRequests = MutableStateFlow<PlacementRequest?>(null)
+    private var placementSeq = 0L
+    private var placementSettleJob: Job? = null
+    var draggingPlacement by mutableStateOf(false)
+        private set
+
     init {
         scope.launch { renderFrames() }
+        scope.launch { collectPlacementRequests() }
     }
 
     // ---- reading ----
@@ -599,7 +614,7 @@ class EditorController(
     private suspend fun renderFrames() {
         frameRequests.filterNotNull().collect { req ->
             val r = renderer ?: return@collect
-            val side = if (req.draft && playing) (previewSide * 3 / 4).coerceAtLeast(160) else previewSide
+            val side = if (req.draft && (playing || draggingPlacement)) (previewSide * 3 / 4).coerceAtLeast(160) else previewSide
             val targetReuse = bitmaps[nextBitmap]
             val bmp = withContext(engine.preview) {
                 runCatching { r.renderBitmap(req.time, side.toUInt(), req.draft, null, targetReuse) }.getOrNull()
@@ -775,6 +790,40 @@ class EditorController(
         }
         seek(c.start + target.timeOffsetTicks, draft = false)
     }
+
+    data class KeyframeButtonState(
+        val enabled: Boolean,
+        val active: Boolean,
+        val isVolume: Boolean,
+    )
+
+    fun keyframeButtonState(): KeyframeButtonState {
+        val c = selectedClip ?: return KeyframeButtonState(enabled = false, active = false, isVolume = false)
+        val insideClip = playhead >= c.start && playhead <= c.start + c.duration
+        val rel = (playhead - c.start).coerceIn(0L, c.duration)
+        val tol = maxOf(frameTicks * 2L, (boostlyte.vydra.core.TPS * 0.08).toLong())
+        val isAudioMode = c.kind == ClipKind.AUDIO ||
+            (c.kind == ClipKind.VIDEO && c.hasAudio && (panel == Panel.Volume || submenu == Submenu.ClipAudio))
+        return when {
+            isAudioMode -> KeyframeButtonState(
+                enabled = insideClip && !c.muted,
+                active = c.volumeKeyframes.any { kotlin.math.abs(it.timeOffsetTicks - rel) <= tol },
+                isVolume = true,
+            )
+            c.kind == ClipKind.VIDEO || c.kind == ClipKind.IMAGE || c.kind == ClipKind.TEXT || c.kind == ClipKind.STICKER -> KeyframeButtonState(
+                enabled = insideClip,
+                active = c.visualKeyframes.any { kotlin.math.abs(it.timeOffsetTicks - rel) <= tol },
+                isVolume = false,
+            )
+            else -> KeyframeButtonState(enabled = false, active = false, isVolume = false)
+        }
+    }
+
+    fun toggleKeyframeAtPlayhead() {
+        val st = keyframeButtonState()
+        if (!st.enabled) return
+        if (st.isVolume) toggleVolumeKeyframe() else toggleVisualKeyframe()
+    }
     fun setMask(mask: MaskSettings, merge: Boolean, all: Boolean = false) = withSelected { c -> quickEdit { setMask(c.id, mask, merge, all) } }
     fun setBlendMode(mode: BlendModeKind, all: Boolean = false) = withSelected { c -> edit { setBlendMode(c.id, mode, all) } }
     fun setChromaKey(ck: ChromaKeySettings, merge: Boolean, all: Boolean = false) = withSelected { c -> quickEdit { setChromaKey(c.id, ck, merge, all) } }
@@ -949,9 +998,8 @@ class EditorController(
 
     fun setTextStyle(clip: ULong, style: TextStyle, merge: Boolean, all: Boolean = false) = quickEdit { setTextStyle(clip, style, merge, all) }
 
-    // ---- speech ----
+    // ---- offline Kokoro speech ----
 
-    val ttsCreditsRemaining: Long? get() = host.ttsCreditsRemaining
     val autoAssembleCreditsRemaining: Long? get() = host.autoAssembleCreditsRemaining
     val isSignedIn: Boolean get() = host.accountProfile != null
 
@@ -959,52 +1007,92 @@ class EditorController(
 
     fun showMessage(message: String) = host.tell(message)
 
-    suspend fun loadVoiceCatalog(): VoiceCatalogResult =
-        host.supabaseService.fetchVoiceCatalog()
+    fun offlineVoices(tier: KokoroModelTier = KokoroModelTier.FAST): List<KokoroVoice> =
+        OfflineKokoroTts.voicesFor(tier)
 
-    suspend fun fetchVoicePreview(voice: CatalogVoice): VoicePreviewResult {
-        val base = SpeechRuntime.appContext?.cacheDir ?: project.dir
-        val cacheDir = File(base, "voice-samples")
-        return host.supabaseService.fetchVoicePreviewAudio(voice, cacheDir)
+    fun kokoroPackage(tier: KokoroModelTier = KokoroModelTier.FAST): ModelPackage =
+        OfflineKokoroTts.modelPackage(tier)
+
+    fun isKokoroInstalled(tier: KokoroModelTier = KokoroModelTier.FAST): Boolean =
+        OfflineKokoroTts.isInstalled(tier)
+
+    fun startKokoroDownload(tier: KokoroModelTier = KokoroModelTier.FAST, onDone: () -> Unit = {}) {
+        ModelDownloads.dismiss()
+        ModelDownloads.start(kokoroPackage(tier), onDone)
+    }
+
+    fun cancelKokoroDownload() {
+        ModelDownloads.cancel()
+    }
+
+    suspend fun generateOfflineVoicePreview(
+        voice: KokoroVoice,
+        sampleText: String,
+        pace: Double,
+        pitch: Int,
+        tier: KokoroModelTier = KokoroModelTier.FAST,
+        onChunkProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = SpeechRuntime.appContext?.cacheDir ?: project.dir
+            val cacheDir = File(base, "kokoro-previews")
+            OfflineKokoroTts.generatePreviewWav(
+                voiceId = voice.id,
+                sampleText = sampleText,
+                pace = pace,
+                pitchStep = pitch,
+                cacheDir = cacheDir,
+                tier = tier,
+                onChunkProgress = onChunkProgress,
+            )
+        }
     }
 
     suspend fun speechSettings(clip: ULong): SpeechSettings? =
         runCatching { engine.command { speechSettings(clip) } }.getOrNull()
 
-    /** Generate online TTS via backend and add (or replace) the speech clip on the timeline. */
-    suspend fun generateAndAddSpeech(clip: ULong?, st: SpeechSettings): TtsOutcome {
+    /**
+     * Generate 100% offline chunked Kokoro neural TTS WAV (or reuse an already-previewed WAV matching
+     * the exact script & voice settings) and add or replace the speech clip on the timeline.
+     */
+    suspend fun generateAndAddSpeech(
+        clip: ULong?,
+        st: SpeechSettings,
+        tier: KokoroModelTier = KokoroModelTier.FAST,
+        cachedPreviewWav: File? = null,
+        onChunkProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): TtsOutcome {
         stop()
         val dir = project.mediaDir.apply { mkdirs() }
-        return when (val res = host.supabaseService.generateTtsAudio(st.text, st.voice, st.pace, st.pitch, dir)) {
-            is TtsGenerateResult.Success -> {
-                try {
-                    engine.command {
-                        if (clip == null) addSpeechFile(res.file.absolutePath, st)
-                        else editSpeechFile(clip, res.file.absolutePath, st)
-                    }
-                    refresh()
-                    host.onTtsCreditsUpdated(res.ttsCreditsRemaining)
-                    TtsOutcome.Success
-                } catch (e: Exception) {
-                    res.file.delete()
-                    val msg = e.userMessage
-                    host.tell(msg)
-                    TtsOutcome.Error(msg)
+        val outFile = File(dir, "kokoro_tts_${System.currentTimeMillis()}.wav")
+        return try {
+            withContext(Dispatchers.IO) {
+                if (cachedPreviewWav != null && cachedPreviewWav.isFile && cachedPreviewWav.length() > 44L) {
+                    cachedPreviewWav.copyTo(outFile, overwrite = true)
+                    onChunkProgress(1, 1)
+                } else {
+                    OfflineKokoroTts.synthesizeToWav(
+                        text = st.text,
+                        voiceId = st.voice,
+                        pace = st.pace,
+                        pitchStep = st.pitch,
+                        outWavFile = outFile,
+                        tier = tier,
+                        onChunkProgress = onChunkProgress,
+                    )
                 }
             }
-            is TtsGenerateResult.InsufficientCredits -> {
-                host.tell(res.message)
-                host.onTtsCreditsUpdated(null)
-                TtsOutcome.InsufficientCredits(res.message)
+            engine.command {
+                if (clip == null) addSpeechFile(outFile.absolutePath, st)
+                else editSpeechFile(clip, outFile.absolutePath, st)
             }
-            is TtsGenerateResult.AuthRequired -> {
-                host.tell(res.message)
-                TtsOutcome.Error(res.message)
-            }
-            is TtsGenerateResult.Error -> {
-                host.tell(res.message)
-                TtsOutcome.Error(res.message)
-            }
+            refresh()
+            TtsOutcome.Success
+        } catch (e: Exception) {
+            runCatching { outFile.delete() }
+            val msg = e.userMessage
+            host.tell(msg)
+            TtsOutcome.Error(msg)
         }
     }
 
@@ -1189,23 +1277,54 @@ class EditorController(
     suspend fun placementOf(clip: ULong): boostlyte.vydra.core.Placement? =
         runCatching { engine.command { placement(clip) } }.getOrNull()
 
-    /** Move/scale/turn a clip while a finger does it: one undo step per gesture. */
-    fun setPlacement(clip: ULong, p: boostlyte.vydra.core.Placement, merge: Boolean) {
-        placementJob = scope.launch {
-            runCatching { engine.command { setPlacement(clip, p.x, p.y, p.scale, p.rotation, merge) } }
-            refreshSoon()
-        }
+    suspend fun overlayPlacementsAtPlayhead(): List<Pair<ULong, boostlyte.vydra.core.Placement>> =
+        runCatching { engine.command { overlayPlacements(playhead) } }.getOrDefault(emptyList())
+
+    suspend fun hitTestOverlay(frameX: Double, frameY: Double, padPx: Double): Pair<ULong, boostlyte.vydra.core.Placement>? =
+        runCatching { engine.command { hitTestOverlay(playhead, frameX, frameY, padPx) } }.getOrNull()
+
+    /** Move/scale/turn a clip smoothly: conflated real-time preview with one undo step per gesture. */
+    fun setPlacement(clip: ULong, p: boostlyte.vydra.core.Placement, merge: Boolean, commit: Boolean = !merge) {
+        if (!commit) draggingPlacement = true
+        placementRequests.value = PlacementRequest(
+            clip = clip,
+            p = p,
+            merge = merge,
+            commit = commit,
+            seq = ++placementSeq,
+        )
     }
 
-    private var placementJob: Job? = null
-    private var refreshJob: Job? = null
+    fun commitPlacement(clip: ULong, p: boostlyte.vydra.core.Placement) {
+        setPlacement(clip, p, merge = true, commit = true)
+    }
 
-    /** Re-read the timeline once things calm down (a gesture sends many edits). */
-    private fun refreshSoon() {
-        refreshJob?.cancel()
-        refreshJob = scope.launch {
-            delay(60)
-            refresh()
+    private suspend fun collectPlacementRequests() {
+        placementRequests.filterNotNull().collect { req ->
+            val freshRenderer = runCatching {
+                engine.command {
+                    setPlacement(req.clip, req.p.x, req.p.y, req.p.scale, req.p.rotation, req.merge)
+                    renderer()
+                }
+            }.getOrNull()
+            if (freshRenderer != null) {
+                renderer = freshRenderer
+            }
+            if (req.commit) {
+                draggingPlacement = false
+                placementSettleJob?.cancel()
+                refresh()
+            } else {
+                requestFrame(playhead, draft = true)
+                placementSettleJob?.cancel()
+                placementSettleJob = scope.launch {
+                    delay(140)
+                    if (placementRequests.value?.seq == req.seq) {
+                        draggingPlacement = false
+                        refresh()
+                    }
+                }
+            }
         }
     }
 
@@ -1251,7 +1370,10 @@ class EditorController(
 
     fun discardTakes(ids: List<ULong>) = edit { ids.forEach { runCatching { deleteClip(it) } } }
 
-    fun closeEditor() = host.close()
+    fun closeEditor() {
+        OfflineKokoroTts.trimMemory()
+        host.close()
+    }
 
     // ---- export ----
 

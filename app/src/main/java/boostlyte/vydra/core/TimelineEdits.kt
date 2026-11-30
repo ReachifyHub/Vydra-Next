@@ -2,9 +2,11 @@ package boostlyte.vydra.core
 
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
+import kotlin.math.sin
 
 object TimelineEdits {
     const val VOICEOVER_PREFIX = "Voiceover"
@@ -1552,6 +1554,57 @@ object TimelineEdits {
             scale = eff.scale,
             rotation = eff.rotation,
         )
+    }
+
+    fun overlayPlacements(
+        store: ProjectStore,
+        timeTicks: Long,
+    ): List<Pair<Long, Placement>> {
+        val snap = store.snapshot
+        val out = ArrayList<Pair<Long, Placement>>()
+        for (li in (snap.videoLanes.size - 1) downTo 1) {
+            val lane = snap.videoLanes[li]
+            for (c in lane.clips.asReversed()) {
+                if (timeTicks < c.start || timeTicks >= c.end) continue
+                if (c.kind == ClipKind.ADJUSTMENT || c.kind == ClipKind.MISSING || c.kind == ClipKind.BLANK || c.kind == ClipKind.AUDIO) continue
+                val (baseW, baseH) = baseClipBox(snap, c)
+                val rel = (timeTicks - c.start).coerceIn(0L, c.duration)
+                val eff = effectiveTransformAt(snap, c, rel)
+                out += c.id to Placement(
+                    x = eff.posX,
+                    y = eff.posY,
+                    width = baseW,
+                    height = baseH,
+                    scale = eff.scale,
+                    rotation = eff.rotation,
+                )
+            }
+        }
+        return out
+    }
+
+    fun hitTestOverlay(
+        store: ProjectStore,
+        timeTicks: Long,
+        frameX: Double,
+        frameY: Double,
+        padPx: Double = 24.0,
+    ): Pair<Long, Placement>? {
+        for ((id, pl) in overlayPlacements(store, timeTicks)) {
+            val dx = frameX - pl.x
+            val dy = frameY - pl.y
+            val rad = Math.toRadians(-pl.rotation)
+            val cRot = cos(rad)
+            val sRot = sin(rad)
+            val lx = dx * cRot - dy * sRot
+            val ly = dx * sRot + dy * cRot
+            val hw = (pl.width * pl.scale) / 2.0 + padPx
+            val hh = (pl.height * pl.scale) / 2.0 + padPx
+            if (abs(lx) <= hw && abs(ly) <= hh) {
+                return id to pl
+            }
+        }
+        return null
     }
 
     fun setPlacement(store: ProjectStore, clipId: Long, x: Double, y: Double, scale: Double, rotation: Double, merge: Boolean) {

@@ -179,13 +179,6 @@ private fun VolumePanel(ed: EditorController, c: ClipInfo, close: () -> Unit, mo
                 PanelAction(LucideIcons.ChevronRight.glyph(), "Next keyframe", { ed.jumpVolumeKeyframe(next = true) }, tag = "volume_kf_next_button")
             }
             PanelAction(
-                Glyphs.keyframe(filled = hasKfAtPlayhead),
-                if (hasKfAtPlayhead) "Remove volume keyframe" else "Add volume keyframe",
-                { ed.toggleVolumeKeyframe() },
-                enabled = insideClip && !c.muted,
-                tag = "volume_keyframe_toggle_button",
-            )
-            PanelAction(
                 (if (c.muted) LucideIcons.VolumeX else LucideIcons.Volume2).glyph(),
                 if (c.muted) "Unmute" else "Mute",
                 { ed.setMuted(!c.muted) },
@@ -262,13 +255,6 @@ private fun OpacityPanel(ed: EditorController, c: ClipInfo, close: () -> Unit, m
     ToolPanel(
         "Opacity", close, modifier, tag = "opacity_panel",
         actions = {
-            PanelAction(
-                Glyphs.keyframe(filled = hasKf),
-                if (hasKf) "Remove keyframe" else "Add keyframe",
-                { ed.toggleVisualKeyframe() },
-                enabled = insideClip,
-                tag = "opacity_keyframe_toggle",
-            )
             PanelAction(LucideIcons.CopyCheck.glyph(), "Apply to all", { ed.setOpacity(v, all = true) }, tag = "opacity_apply_to_all")
             PanelAction(LucideIcons.Undo2.glyph(), "Revert", { v = 1.0; ed.setOpacity(1.0) })
         },

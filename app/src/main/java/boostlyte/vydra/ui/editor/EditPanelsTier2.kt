@@ -132,13 +132,6 @@ fun KeyframesPanel(ed: EditorController, c: ClipInfo, close: () -> Unit, modifie
                 PanelAction(LucideIcons.ChevronRight.glyph(), "Next keyframe", { ed.jumpVisualKeyframe(next = true) }, tag = "visual_kf_next_button")
             }
             PanelAction(
-                Glyphs.keyframe(filled = hasKfAtPlayhead),
-                if (hasKfAtPlayhead) "Remove keyframe" else "Add keyframe",
-                { ed.toggleVisualKeyframe() },
-                enabled = insideClip,
-                tag = "visual_kf_toggle_button",
-            )
-            PanelAction(
                 LucideIcons.Undo2.glyph(),
                 "Clear keyframes",
                 { ed.clearVisualKeyframes() },

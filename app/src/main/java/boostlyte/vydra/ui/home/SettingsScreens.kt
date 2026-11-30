@@ -55,8 +55,11 @@ import boostlyte.vydra.R
 import boostlyte.vydra.cloud.AppUpdateService
 import boostlyte.vydra.cloud.SupabaseService
 import boostlyte.vydra.cloud.UserProfile
+import boostlyte.vydra.core.KokoroModelFiles
 import boostlyte.vydra.core.ModelPackage
+import boostlyte.vydra.core.OfflineKokoroTts
 import boostlyte.vydra.core.engineVersion
+import boostlyte.vydra.core.kokoroModels
 import boostlyte.vydra.core.speechModels
 import boostlyte.vydra.engine.ModelDownloads
 import boostlyte.vydra.engine.megabytes
@@ -126,11 +129,13 @@ private fun packageLabel(id: String) = when (id) {
     "whisper-base" -> "Captions: faster speech model"
     "whisper-small" -> "Captions: more accurate speech model"
     "whisper-tiny" -> "Captions: legacy faster model"
-    else -> "Natural voices"
+    KokoroModelFiles.FAST_MODEL_ID -> "Kokoro Fast voices (offline TTS)"
+    KokoroModelFiles.QUALITY_MODEL_ID -> "Kokoro Studio Pro voices (offline TTS)"
+    else -> "Offline voice model"
 }
 
-/** Bytes a package's folder holds now (finished and partly downloaded files). */
-private fun bytesOnDisk(p: ModelPackage): Long = File(p.dir).listFiles()?.sumOf { if (it.isFile) it.length() else 0L } ?: 0L
+/** Bytes a package's folder holds now (finished, extracted, and partly downloaded files). */
+private fun bytesOnDisk(p: ModelPackage): Long = KokoroModelFiles.directorySizeBytes(File(p.dir))
 
 @Composable
 fun SettingsScreen(vm: AppViewModel) {
@@ -141,7 +146,11 @@ fun SettingsScreen(vm: AppViewModel) {
     val updateUi = vm.updateUi
     val stored by produceState(emptyList<Pair<ModelPackage, Long>>(), refresh, downloading) {
         value = withContext(Dispatchers.IO) {
-            runCatching { speechModels().map { it to bytesOnDisk(it) }.filter { it.second > 0 } }.getOrDefault(emptyList())
+            runCatching {
+                (kokoroModels() + speechModels())
+                    .map { it to bytesOnDisk(it) }
+                    .filter { it.second > 0 }
+            }.getOrDefault(emptyList())
         }
     }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -184,7 +193,7 @@ fun SettingsScreen(vm: AppViewModel) {
         Row48("About Vydra", tag = "settings_about_vydra") { vm.show(Screen.About) }
         if (stored.isNotEmpty()) {
             Spacer(Modifier.height(24.dp))
-            Text("Downloaded for captions", style = FcType.Label, color = Fc.Secondary, modifier = Modifier.padding(horizontal = 12.dp))
+            Text("Downloaded offline models", style = FcType.Label, color = Fc.Secondary, modifier = Modifier.padding(horizontal = 12.dp))
             Spacer(Modifier.height(8.dp))
             for ((p, bytes) in stored) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 12.dp).testTag("settings_model_${p.id}"), verticalAlignment = Alignment.CenterVertically) {
@@ -203,6 +212,9 @@ fun SettingsScreen(vm: AppViewModel) {
             "Delete",
             onConfirm = {
                 asking = null
+                if (p.id in KokoroModelFiles.ALL_MODEL_IDS) {
+                    OfflineKokoroTts.trimMemory()
+                }
                 File(p.dir).deleteRecursively()
                 refresh++
             },
@@ -667,6 +679,9 @@ fun LicencesScreen(vm: AppViewModel) {
         val parts = listOf(
             "Vydra engine" to "MIT OR Apache-2.0, the Vydra contributors",
             "ONNX Runtime (captions engine)" to "MIT, Microsoft Corporation",
+            "sherpa-onnx (offline TTS runtime)" to "Apache-2.0, Next-gen Kaldi / k2-fsa",
+            "Kokoro-82M (offline studio voices)" to "Apache-2.0, hexgrad",
+            "Apache Commons Compress" to "Apache-2.0, The Apache Software Foundation",
             "Whisper speech models (optional download)" to "MIT, OpenAI",
             "Inter (UI font)" to "SIL Open Font License 1.1, the Inter Project Authors",
             "Lucide (icons)" to "ISC, Lucide Contributors",

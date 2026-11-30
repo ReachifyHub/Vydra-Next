@@ -387,6 +387,14 @@ class MobileSession {
         TimelineEdits.placement(store, clip.toLong())
     }
 
+    fun overlayPlacements(timeTicks: Long): List<Pair<ULong, Placement>> = synchronized(lock) {
+        TimelineEdits.overlayPlacements(store, timeTicks).map { (id, pl) -> id.toULong() to pl }
+    }
+
+    fun hitTestOverlay(timeTicks: Long, frameX: Double, frameY: Double, padPx: Double): Pair<ULong, Placement>? = synchronized(lock) {
+        TimelineEdits.hitTestOverlay(store, timeTicks, frameX, frameY, padPx)?.let { (id, pl) -> id.toULong() to pl }
+    }
+
     fun setPlacement(clip: ULong, x: Double, y: Double, scale: Double, rotation: Double, merge: Boolean) = synchronized(lock) {
         TimelineEdits.setPlacement(store, clip.toLong(), x, y, scale, rotation, merge)
     }
