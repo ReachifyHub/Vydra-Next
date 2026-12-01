@@ -245,40 +245,53 @@ object AppUpdateService {
         val responseCode: Int,
     )
 
-    private fun openFollowingRedirects(initialUrl: String): OpenedResponse {
+    private fun openFollowingRedirects(
+        initialUrl: String,
+        accept: String = "*/*",
+        readTimeoutMs: Int = 60_000,
+        noCache: Boolean = false,
+    ): OpenedResponse {
         var current = initialUrl
         for (hop in 0 until 8) {
             val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 requestMethod = "GET"
                 connectTimeout = 12_000
-                readTimeout = 60_000
-                setRequestProperty("Accept", "*/*")
+                readTimeout = readTimeoutMs
+                setRequestProperty("Accept", accept)
+                setRequestProperty("User-Agent", "Vydra-Android")
+                if (noCache) {
+                    useCaches = false
+                    setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")
+                    setRequestProperty("Pragma", "no-cache")
+                }
             }
             val code = conn.responseCode
             if (code in setOf(301, 302, 303, 307, 308)) {
                 val loc = conn.getHeaderField("Location")?.trim().orEmpty()
                 conn.disconnect()
                 val resolved = resolveHttpsRedirect(current, loc)
-                    ?: throw IOException("Blocked unsafe redirect during update download.")
+                    ?: throw IOException("Blocked unsafe redirect while connecting to update server.")
                 current = resolved
                 continue
             }
             return OpenedResponse(conn, code)
         }
-        throw IOException("Too many redirects while downloading update.")
+        throw IOException("Too many redirects while connecting to update server.")
     }
 
     private fun fetchUpdateJson(url: String): String {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 12_000
-            readTimeout = 15_000
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("Cache-Control", "no-cache")
-        }
+        val validated = validateHttpsUrl(url)
+            ?: throw IOException("Invalid update check URL.")
+        val opened = openFollowingRedirects(
+            initialUrl = validated,
+            accept = "application/json",
+            readTimeoutMs = 15_000,
+            noCache = true,
+        )
+        val conn = opened.connection
         return try {
-            val code = conn.responseCode
+            val code = opened.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (code !in 200..299) {

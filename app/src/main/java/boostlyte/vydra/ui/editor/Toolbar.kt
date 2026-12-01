@@ -113,6 +113,7 @@ private fun addTools(ed: EditorController) = listOf(
     Tool("editor_tool_adjust_layer", "Adjust layer", LucideIcons.Layers.glyph()) { ed.addAdjustmentClip() },
     Tool("editor_tool_captions", "Captions", LucideIcons.Captions.glyph(), enabled = ed.duration > 0) { ed.panel = Panel.Captions },
     Tool("editor_tool_auto_assemble", "Auto assemble", LucideIcons.WandSparkles.glyph()) { ed.panel = Panel.AutoAssemble },
+    Tool("editor_tool_pacing", "Pacing", LucideIcons.Zap.glyph()) { ed.panel = Panel.Pacing },
     Tool("editor_tool_files", "Files", LucideIcons.File.glyph()) { ed.submenu = Submenu.Files },
     Tool("editor_tool_blank", "Blank", LucideIcons.RectangleHorizontal.glyph()) { ed.addBlank() },
     Tool("editor_tool_aspect_ratio", "Aspect ratio", LucideIcons.Ratio.glyph()) { ed.panel = Panel.AspectRatio },
@@ -195,6 +196,7 @@ private fun clipTools(ed: EditorController, c: ClipInfo): List<Tool> {
             Tool("editor_tool_voice_fx", "Voice FX", LucideIcons.Headphones.glyph(), active = ed.panel == Panel.VoiceFx || c.audioEffect.isActive) { ed.panel = Panel.VoiceFx },
             Tool("editor_tool_beats", "Beats", LucideIcons.Activity.glyph(), active = ed.panel == Panel.Beats || c.beatMarkers.isNotEmpty()) { ed.panel = Panel.Beats },
             Tool("editor_tool_denoise", "Denoise", LucideIcons.AudioWaveform.glyph()) { ed.panel = Panel.Denoise },
+            Tool("editor_tool_silence", "Silence", LucideIcons.Scissors.glyph(), active = ed.panel == Panel.Silence) { ed.panel = Panel.Silence },
             duplicate, replace,
         )
         ClipKind.BLANK -> listOf(split, delete, duplicate, replace)
@@ -225,6 +227,7 @@ private fun clipAudioTools(ed: EditorController, c: ClipInfo) = listOf(
     Tool("editor_tool_voice_fx", "Voice FX", LucideIcons.Headphones.glyph(), active = ed.panel == Panel.VoiceFx || c.audioEffect.isActive) { ed.panel = Panel.VoiceFx },
     Tool("editor_tool_beats", "Beats", LucideIcons.Activity.glyph(), active = ed.panel == Panel.Beats || c.beatMarkers.isNotEmpty()) { ed.panel = Panel.Beats },
     Tool("editor_tool_denoise", "Denoise", LucideIcons.AudioWaveform.glyph(), active = ed.panel == Panel.Denoise) { ed.panel = Panel.Denoise },
+    Tool("editor_tool_silence", "Silence", LucideIcons.Scissors.glyph(), active = ed.panel == Panel.Silence) { ed.panel = Panel.Silence },
     Tool("editor_tool_extract_audio", "Extract audio", LucideIcons.AudioLines.glyph(), enabled = c.speed < 5.0) { ed.extractAudio() },
 )
 

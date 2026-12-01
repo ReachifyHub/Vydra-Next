@@ -37,7 +37,11 @@ import boostlyte.vydra.core.KokoroModelTier
 import boostlyte.vydra.core.KokoroVoice
 import boostlyte.vydra.core.OfflineKokoroTts
 import boostlyte.vydra.core.Renderer
+import boostlyte.vydra.core.DuckPreset
+import boostlyte.vydra.core.RetentionPacing
 import boostlyte.vydra.core.SessionStatus
+import boostlyte.vydra.core.SilenceAnalysis
+import boostlyte.vydra.core.SilencePreset
 import boostlyte.vydra.core.SpeechAndCaptions
 import boostlyte.vydra.core.SpeechRuntime
 import boostlyte.vydra.core.SpeechSettings
@@ -100,6 +104,15 @@ sealed interface Panel {
     data object Beats : Panel
     data object Sfx : Panel
     data object VoiceFx : Panel
+    data object Silence : Panel
+    data object Pacing : Panel
+}
+
+enum class SafeZoneMode(val label: String) {
+    OFF("Off"),
+    SHORTS("Shorts 9:16"),
+    LONG_FORM("16:9 Safe"),
+    THIRDS("3×3 Grid"),
 }
 
 /** The tool bar's submenus. */
@@ -116,16 +129,10 @@ interface EditorHost {
     fun requestMicrophone(onGranted: () -> Unit)
     val supabaseService: SupabaseService
     val accountProfile: UserProfile?
-    val ttsCreditsRemaining: Long?
-    val autoAssembleCreditsRemaining: Long?
-    fun onTtsCreditsUpdated(ttsCredits: Long?)
-    fun onAutoAssembleCreditsUpdated(autoAssembleCredits: Long?)
-    fun openBuyCredit()
 }
 
 sealed interface TtsOutcome {
     data object Success : TtsOutcome
-    data class InsufficientCredits(val message: String) : TtsOutcome
     data class Error(val message: String) : TtsOutcome
 }
 
@@ -185,6 +192,21 @@ class EditorController(
     var gesture by mutableStateOf(false)
     /** Scene Map text preserved while user switches between Auto Assemble and Captions. */
     var sceneMapDraft by mutableStateOf("")
+    /** Non-exported framing & safe-zone overlay guide shown over the preview monitor. */
+    var safeZone by mutableStateOf(SafeZoneMode.OFF)
+        private set
+
+    fun cycleSafeZone() {
+        val w = timeline?.width?.toInt() ?: 1080
+        val h = timeline?.height?.toInt() ?: 1920
+        val portrait = h >= w
+        safeZone = when (safeZone) {
+            SafeZoneMode.OFF -> if (portrait) SafeZoneMode.SHORTS else SafeZoneMode.LONG_FORM
+            SafeZoneMode.SHORTS -> SafeZoneMode.THIRDS
+            SafeZoneMode.LONG_FORM -> SafeZoneMode.THIRDS
+            SafeZoneMode.THIRDS -> SafeZoneMode.OFF
+        }
+    }
 
     val media = MediaCache(engine, scope)
     private var renderer: Renderer? = null
@@ -320,6 +342,8 @@ class EditorController(
 
     /** Save the project file and its listing now. */
     suspend fun save() {
+        saveJob?.cancel()
+        saveJob = null
         val t = timeline ?: return
         if (t.revision.toLong() == lastSaved) return
         val path = project.projectFile.absolutePath
@@ -928,6 +952,101 @@ class EditorController(
     fun setAudioEffect(effect: AudioEqSettings, merge: Boolean, all: Boolean = false) =
         withSelected { c -> quickEdit { setAudioEffect(c.id, effect, merge, all) } }
 
+    fun autoDuckSelected(preset: DuckPreset) {
+        val c = selectedClip ?: return
+        stop()
+        scope.launch {
+            try {
+                val res = engine.command { autoDuckClip(c.id, preset.ratio) }
+                refresh()
+                save()
+                val segLabel = if (res.duckedSegments == 1) "1 voice cue" else "${res.duckedSegments} voice cues"
+                host.tell("Auto-ducked under $segLabel.")
+            } catch (e: Exception) {
+                host.tell(e.userMessage)
+            }
+        }
+    }
+
+    suspend fun analyzeClipSilence(clipId: ULong, preset: SilencePreset): Result<SilenceAnalysis> =
+        runCatching { engine.command { analyzeSilence(clipId, preset) } }
+
+    fun removeClipSilence(preset: SilencePreset) {
+        val c = selectedClip ?: return
+        stop()
+        scope.launch {
+            try {
+                val res = engine.command { applySilenceRemoval(c.id, preset) }
+                refresh()
+                save()
+                val sec = "%.1fs".format(res.savedTicks.toDouble() / boostlyte.vydra.core.TPS.toDouble())
+                host.tell("Removed ${res.pausesRemoved} pause${if (res.pausesRemoved == 1) "" else "s"} • Saved $sec.")
+                panel = null
+            } catch (e: Exception) {
+                host.tell(e.userMessage)
+            }
+        }
+    }
+
+    fun applyBatchKenBurns(clear: Boolean = false) {
+        stop()
+        scope.launch {
+            try {
+                val n = engine.command { applyBatchKenBurnsMain(clear) }
+                refresh()
+                save()
+                host.tell(
+                    if (clear) "Cleared motion on $n clip${if (n == 1) "" else "s"}."
+                    else "Applied varied Ken Burns motion to $n clip${if (n == 1) "" else "s"}.",
+                )
+            } catch (e: Exception) {
+                host.tell(e.userMessage)
+            }
+        }
+    }
+
+    fun applyBatchTransitions(clear: Boolean = false) {
+        stop()
+        scope.launch {
+            try {
+                val res = engine.command { applyBatchTransitionsMain(clear) }
+                refresh()
+                save()
+                host.tell(
+                    if (clear) "Cleared main track transitions."
+                    else "Added ${res.transitionsCount} seamless transition${if (res.transitionsCount == 1) "" else "s"}.",
+                )
+            } catch (e: Exception) {
+                host.tell(e.userMessage)
+            }
+        }
+    }
+
+    fun applyRetentionPunchZoom(
+        intervalSec: Double,
+        zoomScale: Double,
+        syncToBeats: Boolean,
+        clear: Boolean = false,
+    ) {
+        val targetId = selectedClip?.id
+        stop()
+        scope.launch {
+            try {
+                val count = engine.command {
+                    applyRetentionPunchZoom(targetId, intervalSec, zoomScale, syncToBeats, clear)
+                }
+                refresh()
+                save()
+                host.tell(
+                    if (clear) "Cleared punch-in zoom keyframes."
+                    else "Added $count retention zoom keyframes.",
+                )
+            } catch (e: Exception) {
+                host.tell(e.userMessage)
+            }
+        }
+    }
+
     fun addBuiltInSfx(sfxId: String) {
         stop()
         scope.launch {
@@ -1000,10 +1119,7 @@ class EditorController(
 
     // ---- offline Kokoro speech ----
 
-    val autoAssembleCreditsRemaining: Long? get() = host.autoAssembleCreditsRemaining
     val isSignedIn: Boolean get() = host.accountProfile != null
-
-    fun openBuyCredit() = host.openBuyCredit()
 
     fun showMessage(message: String) = host.tell(message)
 
@@ -1025,24 +1141,47 @@ class EditorController(
         ModelDownloads.cancel()
     }
 
+    private fun kokoroPreviewCacheDir(): File {
+        val base = SpeechRuntime.appContext?.cacheDir ?: project.dir
+        return File(base, "kokoro-previews")
+    }
+
+    fun hasCachedVoiceSample(voice: KokoroVoice, tier: KokoroModelTier = KokoroModelTier.FAST): Boolean =
+        OfflineKokoroTts.isVoiceSampleCached(kokoroPreviewCacheDir(), voice.id, tier)
+
+    suspend fun generateVoiceSample(
+        voice: KokoroVoice,
+        tier: KokoroModelTier = KokoroModelTier.FAST,
+        cancel: boostlyte.vydra.core.CancelToken? = null,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            OfflineKokoroTts.generateVoiceSampleWav(
+                voiceId = voice.id,
+                cacheDir = kokoroPreviewCacheDir(),
+                tier = tier,
+                cancel = cancel,
+            )
+        }
+    }
+
     suspend fun generateOfflineVoicePreview(
         voice: KokoroVoice,
         sampleText: String,
         pace: Double,
         pitch: Int,
         tier: KokoroModelTier = KokoroModelTier.FAST,
+        cancel: boostlyte.vydra.core.CancelToken? = null,
         onChunkProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            val base = SpeechRuntime.appContext?.cacheDir ?: project.dir
-            val cacheDir = File(base, "kokoro-previews")
             OfflineKokoroTts.generatePreviewWav(
                 voiceId = voice.id,
                 sampleText = sampleText,
                 pace = pace,
                 pitchStep = pitch,
-                cacheDir = cacheDir,
+                cacheDir = kokoroPreviewCacheDir(),
                 tier = tier,
+                cancel = cancel,
                 onChunkProgress = onChunkProgress,
             )
         }
@@ -1103,15 +1242,12 @@ class EditorController(
         private set
     var captionError by mutableStateOf<String?>(null)
         private set
-    var captionNeedsBuyCredit by mutableStateOf(false)
-        private set
     private var captionOnlineJob: Job? = null
     @Volatile
     private var captionCancelled = false
 
     fun clearCaptionError() {
         captionError = null
-        captionNeedsBuyCredit = false
     }
 
     val hasGeneratedCaptions: Boolean
@@ -1121,15 +1257,13 @@ class EditorController(
         }
 
     /**
-     * Generates online captions with word-level timestamps using Auto Assemble credits.
-     * Backend handles credit calculation, reuse, and error refunds authoritatively.
+     * Generates online captions with word-level timestamps.
      */
     fun makeCaptions(language: String) {
         if (captionProgress != null) return
         stop()
         captionCancelled = false
         captionError = null
-        captionNeedsBuyCredit = false
         captionProgress = CaptionStatus(0.08, "Generating", false, null, 0u)
         captionOnlineJob = scope.launch {
             val baseCache = SpeechRuntime.appContext?.cacheDir ?: project.dir
@@ -1180,7 +1314,6 @@ class EditorController(
                         if (captionCancelled || !isActive) return@launch
                         captionProgress = CaptionStatus(0.95, "Generating", false, null, 0u)
                         val count = engine.command { applyOnlineCaptions(res.transcript) }
-                        host.onAutoAssembleCreditsUpdated(res.autoAssembleCreditsRemaining)
                         if (count == 0) {
                             captionError = "No spoken words with timestamps were returned."
                             host.tell("No spoken words with timestamps were returned.")
@@ -1189,22 +1322,18 @@ class EditorController(
                     is CaptionsGenerateResult.InsufficientCredits -> {
                         if (!captionCancelled) {
                             captionError = res.message
-                            captionNeedsBuyCredit = true
-                            host.onAutoAssembleCreditsUpdated(null)
                             host.tell(res.message)
                         }
                     }
                     is CaptionsGenerateResult.AuthRequired -> {
                         if (!captionCancelled) {
                             captionError = res.message
-                            captionNeedsBuyCredit = false
                             host.tell(res.message)
                         }
                     }
                     is CaptionsGenerateResult.Error -> {
                         if (!captionCancelled && res.message != "cancelled") {
                             captionError = res.message
-                            captionNeedsBuyCredit = false
                             host.tell(res.message)
                         }
                     }
@@ -1212,7 +1341,6 @@ class EditorController(
             } catch (e: Exception) {
                 if (!captionCancelled) {
                     captionError = e.userMessage
-                    captionNeedsBuyCredit = false
                     host.tell(e.userMessage)
                 }
             } finally {

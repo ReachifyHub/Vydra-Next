@@ -167,6 +167,119 @@ class OfflineKokoroTtsTest {
         }
     }
 
+    @Test
+    fun sampleCacheFileAndIsVoiceSampleCachedTrackPerTierSampleWavs() {
+        val cacheDir = Files.createTempDirectory("vydra_samples_test").toFile()
+        try {
+            val fastFile = OfflineKokoroTts.sampleCacheFile(cacheDir, "af_bella", KokoroModelTier.FAST)
+            val proFile = OfflineKokoroTts.sampleCacheFile(cacheDir, "af_heart", KokoroModelTier.QUALITY)
+            assertTrue(fastFile.parentFile?.name == "samples")
+            assertEquals("sample_${KokoroModelTier.FAST.id}_af_bella.wav", fastFile.name)
+            assertEquals("sample_${KokoroModelTier.QUALITY.id}_af_heart.wav", proFile.name)
+
+            assertFalse(OfflineKokoroTts.isVoiceSampleCached(cacheDir, "af_bella", KokoroModelTier.FAST))
+
+            // Header-only (<= 44 bytes) must not count as a cached sample
+            fastFile.parentFile?.mkdirs()
+            fastFile.writeBytes(ByteArray(44))
+            assertFalse(OfflineKokoroTts.isVoiceSampleCached(cacheDir, "af_bella", KokoroModelTier.FAST))
+
+            // Valid PCM-16 WAV > 44 bytes counts as cached and blank preview hits it directly
+            KokoroAudioPostProcessor.writeMonoPcm16Wav(FloatArray(240) { 0.1f }, 48_000, fastFile)
+            assertTrue(OfflineKokoroTts.isVoiceSampleCached(cacheDir, "af_bella", KokoroModelTier.FAST))
+            assertFalse(OfflineKokoroTts.isVoiceSampleCached(cacheDir, "af_bella", KokoroModelTier.QUALITY))
+
+            var progressHit = false
+            val resolved = OfflineKokoroTts.generatePreviewWav(
+                voiceId = "af_bella",
+                sampleText = "   ",
+                pace = 1.0,
+                pitchStep = 0,
+                cacheDir = cacheDir,
+                tier = KokoroModelTier.FAST,
+                onChunkProgress = { done, total ->
+                    if (done == 1 && total == 1) progressHit = true
+                },
+            )
+            assertEquals(fastFile.absolutePath, resolved.absolutePath)
+            assertTrue(progressHit)
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scriptNormalizerHandlesUrlsBulletsAbbreviationsAndPunctuationRuns() {
+        val raw = """
+            • First item e.g. check https://www.vydra-editor.netlify.app!!
+            - Second vs. third i.e. why???
+            1) Ordered step....
+        """.trimIndent()
+        val normalized = KokoroAudioPostProcessor.normalizeScriptForSpeech(raw)
+        assertFalse(normalized.contains("•"))
+        assertFalse(normalized.contains("https://"))
+        assertFalse(normalized.contains("www."))
+        assertTrue(normalized.contains("vydra-editor.netlify.app"))
+        assertTrue(normalized.contains("for example"))
+        assertTrue(normalized.contains("versus"))
+        assertTrue(normalized.contains("that is"))
+        assertFalse(normalized.contains("!!"))
+        assertFalse(normalized.contains("???"))
+        assertFalse(normalized.contains("...."))
+    }
+
+    @Test
+    fun splitTextIntoTimedChunksAssignsContextPausesAndSkipsNoiseOnlyFragments() {
+        val raw = """
+            Hook clause, that continues into a long explanation with plenty of extra words so the comma splits first.
+
+            ---
+            ...
+
+            New paragraph starts cleanly.
+        """.trimIndent()
+        val timed = KokoroAudioPostProcessor.splitTextIntoTimedChunks(raw, maxChars = 75, maxWords = 14)
+        assertTrue("Expected at least 3 spoken chunks", timed.size >= 3)
+        assertTrue("Symbol-only chunks must be skipped", timed.none { it.text.contains("---") || it.text == "..." })
+
+        val commaChunk = timed.firstOrNull { it.text.endsWith(",") }
+        assertNotNull("Expected a clause ending in comma", commaChunk)
+        assertEquals(75, commaChunk!!.pauseAfterMs)
+
+        val paragraphBoundary = timed.dropLast(1).firstOrNull { it.pauseAfterMs == 320 }
+        assertNotNull("Expected 320 ms pause at paragraph boundary", paragraphBoundary)
+        assertEquals(185, timed.last().pauseAfterMs)
+    }
+
+    @Test
+    fun masterSpeechAudioAndUpsampleCubicAndAtomicWavWorkCleanly() {
+        val sr = 24_000
+        val wave = FloatArray(sr / 2) { i ->
+            val amp = if (i == sr / 4) 1.35f else 0.12f
+            (amp * sin(2.0 * PI * 330.0 * i / sr)).toFloat()
+        }
+        val mastered = KokoroAudioPostProcessor.masterSpeechAudio(wave)
+        assertEquals(wave.size, mastered.size)
+        assertTrue(mastered.all { it.isFinite() && it in -0.98f..0.98f })
+
+        val up = KokoroAudioPostProcessor.upsampleCubic(mastered, sr, 48_000)
+        assertEquals(mastered.size * 2, up.size)
+        assertTrue(up.all { it.isFinite() && it in -0.99f..0.99f })
+
+        val dir = Files.createTempDirectory("vydra_wav_atomic").toFile()
+        try {
+            val outWav = File(dir, "mastered.wav")
+            KokoroAudioPostProcessor.writeMonoPcm16Wav(up, 48_000, outWav)
+            assertTrue(outWav.isFile && outWav.length() > 44L)
+            assertFalse("Temporary .tmp file must not remain", File(dir, "mastered.wav.tmp").exists())
+            val decoded = WavParser.decodeToStereoFloat(outWav.readBytes())
+            assertNotNull(decoded)
+            assertEquals(48_000, decoded!!.first)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private fun writeTarBz2(outFile: File, entries: List<Pair<String, ByteArray>>) {
         val baos = ByteArrayOutputStream()
         TarArchiveOutputStream(baos).use { tar ->

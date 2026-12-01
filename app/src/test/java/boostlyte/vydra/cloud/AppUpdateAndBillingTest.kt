@@ -131,4 +131,11 @@ class AppUpdateAndBillingTest {
         assertTrue(autoDecoded.contains("VYDRA_AUTO_ASSEMBLE_3000"))
         assertTrue(autoDecoded.contains("My Vydra account email is: voice@example.com"))
     }
+
+    @Test
+    fun updateManifestUrlTargetsWebsiteUpdateJson() {
+        assertEquals("https://vydra-editor.netlify.app/update.json", AppUpdateService.UPDATE_JSON_URL)
+        assertTrue(AppUpdateService.PRIVACY_POLICY_URL.startsWith("https://vydra-editor.netlify.app/"))
+        assertTrue(AppUpdateService.TERMS_OF_SERVICE_URL.startsWith("https://vydra-editor.netlify.app/"))
+    }
 }

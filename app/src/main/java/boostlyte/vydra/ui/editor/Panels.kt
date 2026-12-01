@@ -46,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import boostlyte.vydra.core.ClipInfo
+import boostlyte.vydra.core.DuckPreset
 import boostlyte.vydra.core.PresetInfo
 import boostlyte.vydra.core.effectPresets
 import boostlyte.vydra.core.effectSample
@@ -107,10 +108,12 @@ fun EditorPanel(ed: EditorController, panel: Panel, modifier: Modifier = Modifie
         Panel.Beats -> clip?.let { BeatsPanel(ed, it, close, modifier) }
         Panel.Sfx -> SfxPanel(ed, close, modifier)
         Panel.VoiceFx -> clip?.let { VoiceFxPanel(ed, it, close, modifier) }
+        Panel.Silence -> clip?.let { SilencePanel(ed, it, close, modifier) }
+        Panel.Pacing -> PacingPanel(ed, close, modifier)
         is Panel.TextInput -> {}
     }
     // a panel whose clip went away closes
-    val standalone = panel is Panel.Transitions || panel == Panel.AspectRatio || panel == Panel.Canvas || panel == Panel.Voiceover || panel is Panel.TextInput || panel == Panel.Captions || panel == Panel.AutoAssemble || panel is Panel.Speech || panel is Panel.StickerPicker || panel == Panel.Sfx
+    val standalone = panel is Panel.Transitions || panel == Panel.AspectRatio || panel == Panel.Canvas || panel == Panel.Voiceover || panel is Panel.TextInput || panel == Panel.Captions || panel == Panel.AutoAssemble || panel is Panel.Speech || panel is Panel.StickerPicker || panel == Panel.Sfx || panel == Panel.Pacing
     if (clip == null && !standalone) {
         LaunchedEffect(Unit) { ed.panel = null }
     }
@@ -207,9 +210,34 @@ private fun VolumePanel(ed: EditorController, c: ClipInfo, close: () -> Unit, mo
                 Text("${c.volumeKeyframes.size} volume keyframe${if (c.volumeKeyframes.size == 1) "" else "s"}", style = FcType.Caption, color = Fc.Detail)
                 SelectChip("Clear keyframes", selected = false, onClick = { ed.clearVolumeKeyframes() }, tag = "volume_kf_clear_button")
             }
-        } else {
-            Spacer(Modifier.height(16.dp))
         }
+        Spacer(Modifier.height(6.dp))
+        HorizontalDivider(color = Fc.Divider, thickness = 1.dp)
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "Auto duck to voice",
+            style = FcType.Caption,
+            color = Fc.Secondary,
+            modifier = Modifier.padding(horizontal = FcSize.PanelPadding),
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = FcSize.PanelPadding),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            for (preset in DuckPreset.entries) {
+                SelectChip(
+                    label = preset.label,
+                    selected = false,
+                    onClick = { ed.autoDuckSelected(preset) },
+                    tag = "volume_auto_duck_${preset.name.lowercase()}",
+                )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
     }
 }
 

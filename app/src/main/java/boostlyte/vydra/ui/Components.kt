@@ -166,6 +166,7 @@ fun ToolPanel(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     actions: (@Composable RowScope.() -> Unit)? = null,
+    footer: (@Composable () -> Unit)? = null,
     tag: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -220,6 +221,7 @@ fun ToolPanel(
         }
         // the content scrolls when the room is short (a phone held sideways)
         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) { content() }
+        if (footer != null) footer()
         Spacer(Modifier.fillMaxWidth().windowInsetsBottomHeight(WindowInsets.navigationBars).background(Fc.PanelBand))
     }
 }

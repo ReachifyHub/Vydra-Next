@@ -438,6 +438,7 @@ class ProjectStore {
             stickerColor = c.stickerColor,
             beatMarkers = c.beatMarkers.toList(),
             audioEffect = c.audioEffect,
+            motion = c.motion,
         )
     }
 

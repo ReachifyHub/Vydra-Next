@@ -274,6 +274,7 @@ data class ClipInfo(
     val stickerColor: UInt = 0xFFFD6C32u,
     val beatMarkers: List<Long> = emptyList(),
     val audioEffect: AudioEqSettings = AudioEqSettings(),
+    val motion: String = "",
 )
 
 data class LaneInfo(

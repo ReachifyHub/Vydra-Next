@@ -238,15 +238,12 @@ private fun UserProfileSection(vm: AppViewModel) {
     if (profile != null) {
         ProfileCard(
             profile = profile,
-            ttsCreditsRemaining = account.ttsCreditsRemaining,
-            autoAssembleCreditsRemaining = account.autoAssembleCreditsRemaining,
             projectCount = vm.projectList.size,
             busy = account.busy,
             statusMessage = account.statusMessage,
             isError = account.isError,
             onRefresh = { vm.refreshAccountProfile(silent = false) },
             onEditName = { editingName = true },
-            onBuyCredit = { vm.show(Screen.BuyCredit) },
             onSignOut = { vm.signOutAccount() },
         )
     } else {
@@ -275,15 +272,12 @@ private fun UserProfileSection(vm: AppViewModel) {
 @Composable
 private fun ProfileCard(
     profile: UserProfile,
-    ttsCreditsRemaining: Long?,
-    autoAssembleCreditsRemaining: Long?,
     projectCount: Int,
     busy: Boolean,
     statusMessage: String?,
     isError: Boolean,
     onRefresh: () -> Unit,
     onEditName: () -> Unit,
-    onBuyCredit: () -> Unit,
     onSignOut: () -> Unit,
 ) {
     Column(
@@ -370,52 +364,6 @@ private fun ProfileCard(
             }
             HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
             ProfileDetailRow("Email", profile.email)
-            HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("TTS Credits", style = FcType.Caption, color = Fc.Detail)
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        ttsCreditsRemaining?.let { SupabaseService.formatCredits(it) } ?: if (busy) "Loading…" else "—",
-                        style = FcType.BodySmall,
-                        color = Fc.Title,
-                        modifier = Modifier.testTag("profile_tts_credits_value"),
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        "1 TTS credit = 1 character · Used for TTS generation",
-                        style = FcType.Caption,
-                        color = Fc.Detail,
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                DialogButton(
-                    text = "Buy credit",
-                    onClick = onBuyCredit,
-                    filled = ttsCreditsRemaining == 0L || autoAssembleCreditsRemaining == 0L,
-                    tag = "profile_buy_credit_button",
-                )
-            }
-            HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
-            Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
-                Text("Auto Assemble Credits", style = FcType.Caption, color = Fc.Detail)
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    autoAssembleCreditsRemaining?.let { SupabaseService.formatCredits(it) } ?: if (busy) "Loading…" else "—",
-                    style = FcType.BodySmall,
-                    color = Fc.Title,
-                    modifier = Modifier.testTag("profile_auto_assemble_credits_value"),
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    "Used when Vydra generates the voiceover timing needed to build your video automatically",
-                    style = FcType.Caption,
-                    color = Fc.Detail,
-                )
-            }
             val joined = remember(profile.createdAt) { SupabaseService.formatIsoDate(profile.createdAt) }
             if (joined.isNotBlank()) {
                 HorizontalDivider(color = Fc.Hairline, thickness = 1.dp)
@@ -460,7 +408,7 @@ private fun ProfileDetailRow(label: String, value: String, tag: String? = null) 
 }
 
 @Composable
-private fun AuthCard(
+internal fun AuthCard(
     busy: Boolean,
     statusMessage: String?,
     isError: Boolean,
@@ -614,7 +562,7 @@ private fun EditDisplayNameDialog(
 }
 
 @Composable
-private fun AccountTextField(
+internal fun AccountTextField(
     value: String,
     onValueChange: (String) -> Unit,
     placeholder: String,

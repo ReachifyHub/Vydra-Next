@@ -51,7 +51,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** The screens. */
-enum class Screen { Home, Editor, Export, Settings, About, Licences, BuyCredit }
+enum class Screen { Welcome, Home, Editor, Export, Settings, About, Licences }
 
 /** How a new project starts. */
 enum class NewProject { PhotoLibrary, Files, Folder, Blank, ExtractAudio }
@@ -79,6 +79,7 @@ data class AppUpdateUiState(
     val downloadProgress: Float? = null,
     val downloadError: String? = null,
     val downloadedApk: File? = null,
+    val downloadedForVersionCode: Long? = null,
     val browserFallbackUrl: String? = null,
     val awaitingInstallPermission: Boolean = false,
 )
@@ -94,10 +95,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         private set
     val projects = Projects(app)
     val supabase = SupabaseService(app)
+    private val onboardingPrefs = app.getSharedPreferences("vydra_onboarding", android.content.Context.MODE_PRIVATE)
     var accountState by mutableStateOf(buildInitialAccountState())
         private set
 
-    var screen by mutableStateOf(Screen.Home)
+    var screen by mutableStateOf(
+        run {
+            val signedIn = supabase.currentSession() != null
+            val seenWelcome = onboardingPrefs.getBoolean(KEY_WELCOME_COMPLETED, false)
+            if (signedIn && !seenWelcome) {
+                onboardingPrefs.edit().putBoolean(KEY_WELCOME_COMPLETED, true).apply()
+            }
+            if (!seenWelcome && !signedIn) Screen.Welcome else Screen.Home
+        },
+    )
         private set
     var projectList by mutableStateOf<List<ProjectEntry>>(emptyList())
         private set
@@ -133,6 +144,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         private set
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private var lastUpdateCheckSuccessElapsedMs: Long = -1L
 
     init {
         viewModelScope.launch {
@@ -143,6 +155,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
             if (supabase.currentSession() != null) {
                 refreshAccountProfile(silent = true)
             }
+            checkForUpdatesOnForeground()
+        }
+    }
+
+    fun checkForUpdatesOnForeground() {
+        if (updateUi.checking || updateUi.downloading || updateUi.mandatoryUpdate != null) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val stale = lastUpdateCheckSuccessElapsedMs < 0L || (now - lastUpdateCheckSuccessElapsedMs) >= 30L * 60_000L
+        if (stale) {
             checkForUpdates(silent = true)
         }
     }
@@ -158,9 +179,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         updateCheckJob = viewModelScope.launch {
             when (val res = AppUpdateService.checkForUpdate(appVersionCode)) {
                 is UpdateCheckResult.Success -> {
+                    lastUpdateCheckSuccessElapsedMs = android.os.SystemClock.elapsedRealtime()
                     when (res.requirement) {
                         UpdateRequirement.MANDATORY -> {
                             editor?.stop()
+                            val keepApk = updateUi.downloadedApk?.takeIf {
+                                updateUi.downloadedForVersionCode == res.info.latestVersionCode && it.isFile && it.length() > 0L
+                            }
                             updateUi = updateUi.copy(
                                 checking = false,
                                 mandatoryUpdate = res.info,
@@ -168,19 +193,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                                 upToDateNotice = false,
                                 lastCheckedUpToDate = false,
                                 checkError = null,
-                                downloadedApk = null,
+                                downloadedApk = keepApk,
+                                downloadedForVersionCode = if (keepApk != null) res.info.latestVersionCode else null,
                                 downloadError = null,
                                 awaitingInstallPermission = false,
                             )
                         }
                         UpdateRequirement.AVAILABLE -> {
+                            val keepApk = updateUi.downloadedApk?.takeIf {
+                                updateUi.downloadedForVersionCode == res.info.latestVersionCode && it.isFile && it.length() > 0L
+                            }
                             updateUi = updateUi.copy(
                                 checking = false,
                                 optionalUpdate = if (!silent || updateUi.mandatoryUpdate == null) res.info else null,
                                 upToDateNotice = false,
                                 lastCheckedUpToDate = false,
                                 checkError = null,
-                                downloadedApk = null,
+                                downloadedApk = keepApk,
+                                downloadedForVersionCode = if (keepApk != null) res.info.latestVersionCode else null,
                                 downloadError = null,
                                 awaitingInstallPermission = false,
                             )
@@ -225,7 +255,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         val info = updateUi.mandatoryUpdate ?: updateUi.optionalUpdate ?: return
         if (updateUi.downloading) return
         val existingApk = updateUi.downloadedApk
-        if (existingApk != null && existingApk.isFile && existingApk.length() > 0L) {
+        if (existingApk != null &&
+            updateUi.downloadedForVersionCode == info.latestVersionCode &&
+            existingApk.isFile &&
+            existingApk.length() > 0L
+        ) {
             onApkReady(existingApk)
             return
         }
@@ -234,6 +268,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
             downloading = true,
             downloadProgress = null,
             downloadError = null,
+            downloadedApk = null,
+            downloadedForVersionCode = null,
             browserFallbackUrl = null,
             awaitingInstallPermission = false,
         )
@@ -252,6 +288,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                         downloading = false,
                         downloadProgress = 1f,
                         downloadedApk = res.file,
+                        downloadedForVersionCode = info.latestVersionCode,
                         downloadError = null,
                     )
                     onApkReady(res.file)
@@ -287,7 +324,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         viewModelScope.launch { projectList = withContext(Dispatchers.IO) { projects.list() } }
     }
 
-    private var buyCreditReturnScreen: Screen = Screen.Settings
+    fun markWelcomeCompleted() {
+        if (!onboardingPrefs.getBoolean(KEY_WELCOME_COMPLETED, false)) {
+            onboardingPrefs.edit().putBoolean(KEY_WELCOME_COMPLETED, true).apply()
+        }
+    }
+
+    fun dismissWelcome() {
+        markWelcomeCompleted()
+        clearAccountStatus()
+        screen = Screen.Home
+    }
 
     private fun buildInitialAccountState(): AccountState {
         val cfg = supabase.configStatus()
@@ -351,6 +398,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         viewModelScope.launch {
             when (val res = supabase.signIn(email, password)) {
                 is SupabaseAuthResult.SignedIn -> {
+                    markWelcomeCompleted()
                     accountState = accountState.copy(
                         busy = false,
                         profile = res.session.profile,
@@ -360,6 +408,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                         isError = false,
                     )
                     tell("Signed in as ${res.session.profile.email}")
+                    if (screen == Screen.Welcome) screen = Screen.Home
                     refreshAccountProfile(silent = true)
                 }
                 is SupabaseAuthResult.ConfirmationPending -> {
@@ -378,6 +427,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         viewModelScope.launch {
             when (val res = supabase.signUp(email, password, displayName)) {
                 is SupabaseAuthResult.SignedIn -> {
+                    markWelcomeCompleted()
                     accountState = accountState.copy(
                         busy = false,
                         profile = res.session.profile,
@@ -387,6 +437,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                         isError = false,
                     )
                     tell("Account created")
+                    if (screen == Screen.Welcome) screen = Screen.Home
                     refreshAccountProfile(silent = true)
                 }
                 is SupabaseAuthResult.ConfirmationPending -> {
@@ -478,44 +529,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
     override val accountProfile: UserProfile?
         get() = accountState.profile
 
-    override val ttsCreditsRemaining: Long?
-        get() = accountState.ttsCreditsRemaining
-
-    override val autoAssembleCreditsRemaining: Long?
-        get() = accountState.autoAssembleCreditsRemaining
-
-    override fun onTtsCreditsUpdated(ttsCredits: Long?) {
-        if (ttsCredits != null) {
-            accountState = accountState.copy(ttsCreditsRemaining = ttsCredits)
-        }
-        refreshAccountProfile(silent = true)
-    }
-
-    override fun onAutoAssembleCreditsUpdated(autoAssembleCredits: Long?) {
-        if (autoAssembleCredits != null) {
-            accountState = accountState.copy(autoAssembleCreditsRemaining = autoAssembleCredits)
-        }
-        refreshAccountProfile(silent = true)
-    }
-
-    override fun openBuyCredit() {
-        show(Screen.BuyCredit)
-    }
-
     // ---- navigation ----
 
     fun show(s: Screen) {
-        if (s == Screen.BuyCredit && screen != Screen.BuyCredit) {
-            buyCreditReturnScreen = screen
-        }
+        if (s != Screen.Welcome) markWelcomeCompleted()
         screen = s
     }
 
     fun back() {
         screen = when (screen) {
+            Screen.Welcome -> Screen.Home
             Screen.About -> Screen.Settings
             Screen.Licences -> Screen.About
-            Screen.BuyCredit -> if (buyCreditReturnScreen == Screen.Editor && editor == null) Screen.Home else buyCreditReturnScreen
             Screen.Settings -> Screen.Home
             Screen.Export -> if (editor != null) Screen.Editor else Screen.Home
             else -> Screen.Home
@@ -608,6 +633,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
     }
 
     private suspend fun open(e: Engine, p: ProjectEntry, fresh: Boolean) {
+        markWelcomeCompleted()
         opening = true
         try {
             val entry = withContext(Dispatchers.IO) { projects.touch(p) }
@@ -803,5 +829,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
         exportPhase = ExportPhase.Settings
         screen = if (editor != null) Screen.Editor else Screen.Home
         editor?.scheduleProxies()
+    }
+
+    companion object {
+        private const val KEY_WELCOME_COMPLETED = "welcome_completed"
     }
 }

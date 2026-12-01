@@ -65,7 +65,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import boostlyte.vydra.R
-import boostlyte.vydra.cloud.SupabaseService
 import boostlyte.vydra.engine.ProjectEntry
 import boostlyte.vydra.ui.AppViewModel
 import boostlyte.vydra.ui.Fc
@@ -171,55 +170,13 @@ fun HomeScreen(vm: AppViewModel) {
 
 @Composable
 private fun HomeTopBar(vm: AppViewModel) {
-    val account = vm.accountState
-    val profile = account.profile
-    val ttsCredits = account.ttsCreditsRemaining
-    val autoCredits = account.autoAssembleCreditsRemaining
+    val profile = vm.accountState.profile
     Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp).testTag("home_screen_top_bar"), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             Image(painterResource(R.drawable.ic_launcher_tile), contentDescription = "Vydra", modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)))
         }
         Spacer(Modifier.weight(1f))
         if (profile != null) {
-            val ttsFormatted = ttsCredits?.let { SupabaseService.formatCredits(it) }
-            val autoFormatted = autoCredits?.let { SupabaseService.formatCredits(it) }
-            val placeholder = if (account.busy) "…" else "—"
-            val ttsLabel = ttsFormatted ?: placeholder
-            val autoLabel = autoFormatted ?: placeholder
-            val creditsLabel = "TTS $ttsLabel · Auto $autoLabel"
-            val creditsDescription = "TTS credits: ${ttsFormatted ?: "unavailable"}. Auto Assemble credits: ${autoFormatted ?: "unavailable"}. Open settings."
-            Box(
-                Modifier
-                    .height(48.dp)
-                    .clip(CircleShape)
-                    .clickable(role = Role.Button) { vm.show(Screen.Settings) }
-                    .padding(horizontal = 4.dp)
-                    .testTag("home_credits_badge")
-                    .semantics { contentDescription = creditsDescription },
-                contentAlignment = Alignment.Center,
-            ) {
-                Row(
-                    Modifier
-                        .height(34.dp)
-                        .clip(CircleShape)
-                        .background(Fc.Layer1)
-                        .border(1.dp, Fc.Hairline, CircleShape)
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    GlyphIcon(LucideIcons.WandSparkles.glyph(), Fc.AccentLight, size = 15.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        creditsLabel,
-                        style = FcType.Caption,
-                        color = Fc.Title,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 230.dp),
-                    )
-                }
-            }
             Box(
                 Modifier
                     .size(48.dp)
@@ -231,7 +188,7 @@ private fun HomeTopBar(vm: AppViewModel) {
             ) {
                 Box(
                     Modifier
-                        .size(32.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
                         .background(Fc.Accent.copy(alpha = 0.22f))
                         .border(1.5.dp, Fc.Accent, CircleShape),
@@ -247,8 +204,8 @@ private fun HomeTopBar(vm: AppViewModel) {
                     .clip(CircleShape)
                     .clickable(role = Role.Button) { vm.show(Screen.Settings) }
                     .padding(horizontal = 4.dp)
-                    .testTag("home_credits_badge")
-                    .semantics { contentDescription = "Sign in to view remaining credits" },
+                    .testTag("home_profile_button")
+                    .semantics { contentDescription = "Sign in or open settings" },
                 contentAlignment = Alignment.Center,
             ) {
                 Row(
@@ -260,25 +217,17 @@ private fun HomeTopBar(vm: AppViewModel) {
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    GlyphIcon(LucideIcons.WandSparkles.glyph(), Fc.Secondary, size = 15.dp)
+                    GlyphIcon(LucideIcons.User.glyph(), Fc.Icon, size = 15.dp)
                     Spacer(Modifier.width(6.dp))
                     Text(
                         "Sign in",
                         style = FcType.Caption,
-                        color = Fc.Secondary,
+                        color = Fc.Body,
                         maxLines = 1,
                         softWrap = false,
                     )
                 }
             }
-            FcIconButton(
-                glyph = LucideIcons.User.glyph(),
-                description = "Sign in or profile",
-                onClick = { vm.show(Screen.Settings) },
-                size = 48.dp,
-                tint = Fc.Icon,
-                modifier = Modifier.testTag("home_profile_button"),
-            )
         }
     }
 }

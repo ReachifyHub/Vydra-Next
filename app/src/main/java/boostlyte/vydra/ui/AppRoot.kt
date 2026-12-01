@@ -22,11 +22,11 @@ import androidx.compose.ui.unit.dp
 import boostlyte.vydra.ui.editor.EditorScreen
 import boostlyte.vydra.ui.export.ExportScreen
 import boostlyte.vydra.ui.home.AboutScreen
-import boostlyte.vydra.ui.home.BuyCreditScreen
 import boostlyte.vydra.ui.home.HomeScreen
 import boostlyte.vydra.ui.home.LicencesScreen
 import boostlyte.vydra.ui.home.SettingsScreen
 import boostlyte.vydra.ui.home.UpdateHostOverlay
+import boostlyte.vydra.ui.home.WelcomeScreen
 
 /** The app: the current screen, and messages along the bottom. */
 @OptIn(ExperimentalComposeUiApi::class)
@@ -40,13 +40,13 @@ fun AppRoot(vm: AppViewModel) {
     Box(Modifier.fillMaxSize().background(Fc.Black).semantics { testTagsAsResourceId = true }) {
         val ed = vm.editor
         when (vm.screen) {
+            Screen.Welcome -> WelcomeScreen(vm)
             Screen.Home -> HomeScreen(vm)
             Screen.Editor -> if (ed != null) EditorScreen(ed) else HomeScreen(vm)
             Screen.Export -> ExportScreen(vm)
             Screen.Settings -> SettingsScreen(vm)
             Screen.About -> AboutScreen(vm)
             Screen.Licences -> LicencesScreen(vm)
-            Screen.BuyCredit -> BuyCreditScreen(vm)
         }
         UpdateHostOverlay(vm)
         SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 96.dp)) { data ->

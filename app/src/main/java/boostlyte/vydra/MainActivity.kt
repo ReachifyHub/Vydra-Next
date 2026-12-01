@@ -76,6 +76,11 @@ class MainActivity : ComponentActivity() {
         handle(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        vm.checkForUpdatesOnForeground()
+    }
+
     override fun onStop() {
         super.onStop()
         vm.editor?.stop()

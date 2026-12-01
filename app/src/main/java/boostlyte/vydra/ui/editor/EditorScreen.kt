@@ -62,8 +62,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -268,6 +270,16 @@ private fun TopBar(ed: EditorController, sideBySide: Boolean) {
             FcIconButton(LucideIcons.Redo2.glyph(), "Redo", { ed.redo() }, enabled = st?.canRedo == true, modifier = Modifier.testTag("editor_top_bar_redo_button"))
             Spacer(Modifier.width(8.dp))
         }
+        FcIconButton(
+            glyph = LucideIcons.SquareDashed.glyph(),
+            description = "Safe zone guides: ${ed.safeZone.label}",
+            onClick = { ed.cycleSafeZone() },
+            size = 48.dp,
+            iconSize = 22.dp,
+            tint = if (ed.safeZone != SafeZoneMode.OFF) Fc.AccentLight else Fc.Icon,
+            modifier = Modifier.testTag("editor_safe_zone_button"),
+        )
+        Spacer(Modifier.width(4.dp))
         Box(
             Modifier
                 .padding(end = 12.dp)
@@ -569,6 +581,9 @@ private fun Preview(ed: EditorController, modifier: Modifier) {
                     drawPath(path, Color.White, style = Stroke(2.dp.toPx()))
                 }
             }
+            if (ed.safeZone != SafeZoneMode.OFF) {
+                SafeZoneOverlay(ed.safeZone)
+            }
             if (ed.optimizingPreview) {
                 Box(
                     Modifier
@@ -583,6 +598,89 @@ private fun Preview(ed: EditorController, modifier: Modifier) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.SafeZoneOverlay(mode: SafeZoneMode) {
+    Canvas(Modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        val dash = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))
+        val dangerTint = Fc.Negative.copy(alpha = 0.14f)
+        val guideStroke = Color.White.copy(alpha = 0.52f)
+        val dangerStroke = Fc.AccentLight.copy(alpha = 0.75f)
+        val strokePx = 1.dp.toPx()
+
+        when (mode) {
+            SafeZoneMode.OFF -> Unit
+            SafeZoneMode.SHORTS -> {
+                // Top notch / channel header clearance (10%)
+                val topH = h * 0.10f
+                drawRect(dangerTint, Offset.Zero, Size(w, topH))
+                // Bottom title / caption / audio ticker bar (22%)
+                val botH = h * 0.22f
+                drawRect(dangerTint, Offset(0f, h - botH), Size(w, botH))
+                // Right-hand engagement stack (like, comment, share, remix)
+                val rightW = w * 0.16f
+                val rightTop = h * 0.38f
+                val rightH = (h - botH - rightTop).coerceAtLeast(0f)
+                if (rightH > 0f) {
+                    drawRect(dangerTint, Offset(w - rightW, rightTop), Size(rightW, rightH))
+                    drawRect(
+                        color = dangerStroke,
+                        topLeft = Offset(w - rightW, rightTop),
+                        size = Size(rightW, rightH),
+                        style = Stroke(width = strokePx, pathEffect = dash),
+                    )
+                }
+                drawLine(dangerStroke, Offset(0f, topH), Offset(w, topH), strokePx, pathEffect = dash)
+                drawLine(dangerStroke, Offset(0f, h - botH), Offset(w, h - botH), strokePx, pathEffect = dash)
+                // Inner safe framing rect
+                val padX = w * 0.05f
+                drawRect(
+                    color = guideStroke,
+                    topLeft = Offset(padX, topH),
+                    size = Size((w - padX - rightW).coerceAtLeast(0f), (h - topH - botH).coerceAtLeast(0f)),
+                    style = Stroke(width = strokePx, pathEffect = dash),
+                )
+            }
+            SafeZoneMode.LONG_FORM -> {
+                // 90% inner title-safe box + bottom 13% player scrubber clearance
+                val padX = w * 0.05f
+                val padY = h * 0.05f
+                val botH = h * 0.13f
+                drawRect(dangerTint, Offset(0f, h - botH), Size(w, botH))
+                drawLine(dangerStroke, Offset(0f, h - botH), Offset(w, h - botH), strokePx, pathEffect = dash)
+                drawRect(
+                    color = guideStroke,
+                    topLeft = Offset(padX, padY),
+                    size = Size((w - 2f * padX).coerceAtLeast(0f), (h - 2f * padY).coerceAtLeast(0f)),
+                    style = Stroke(width = strokePx, pathEffect = dash),
+                )
+            }
+            SafeZoneMode.THIRDS -> {
+                // 3x3 rule-of-thirds + subtle center cross
+                drawLine(guideStroke, Offset(w / 3f, 0f), Offset(w / 3f, h), strokePx)
+                drawLine(guideStroke, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), strokePx)
+                drawLine(guideStroke, Offset(0f, h / 3f), Offset(w, h / 3f), strokePx)
+                drawLine(guideStroke, Offset(0f, 2f * h / 3f), Offset(w, 2f * h / 3f), strokePx)
+                val cross = 8.dp.toPx()
+                drawLine(dangerStroke, Offset(w / 2f - cross, h / 2f), Offset(w / 2f + cross, h / 2f), strokePx)
+                drawLine(dangerStroke, Offset(w / 2f, h / 2f - cross), Offset(w / 2f, h / 2f + cross), strokePx)
+            }
+        }
+    }
+    Box(
+        Modifier
+            .align(Alignment.TopEnd)
+            .padding(8.dp)
+            .clip(CircleShape)
+            .background(Fc.Layer1.copy(alpha = 0.80f))
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .testTag("editor_safe_zone_badge"),
+    ) {
+        Text(mode.label, style = FcType.Badge, color = Fc.AccentLight)
     }
 }
 

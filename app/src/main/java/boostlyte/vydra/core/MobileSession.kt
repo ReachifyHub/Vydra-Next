@@ -273,6 +273,43 @@ class MobileSession {
         TimelineEdits.clearVolumeKeyframes(store, clip.toLong())
     }
 
+    fun autoDuckClip(clip: ULong, duckRatio: Double): DuckResult = synchronized(lock) {
+        AudioAutomation.autoDuckClip(store, clip.toLong(), duckRatio)
+    }
+
+    fun analyzeSilence(clip: ULong, preset: SilencePreset): SilenceAnalysis = synchronized(lock) {
+        AudioAutomation.analyzeSilence(store, clip.toLong(), preset)
+    }
+
+    fun applySilenceRemoval(clip: ULong, preset: SilencePreset): SilenceCutResult = synchronized(lock) {
+        AudioAutomation.applySilenceRemoval(store, clip.toLong(), preset)
+    }
+
+    fun applyBatchKenBurnsMain(clear: Boolean = false): Int = synchronized(lock) {
+        RetentionPacing.applyBatchKenBurnsMain(store, clear)
+    }
+
+    fun applyBatchTransitionsMain(clear: Boolean = false, durationSec: Double = 0.35): BatchTransitionsResult = synchronized(lock) {
+        RetentionPacing.applyBatchTransitionsMain(store, clear, durationSec)
+    }
+
+    fun applyRetentionPunchZoom(
+        clip: ULong?,
+        intervalSec: Double,
+        zoomScale: Double,
+        syncToBeats: Boolean,
+        clear: Boolean,
+    ): Int = synchronized(lock) {
+        RetentionPacing.applyRetentionPunchZoom(
+            store = store,
+            targetClipId = clip?.toLong(),
+            intervalSec = intervalSec,
+            zoomScale = zoomScale,
+            syncToBeats = syncToBeats,
+            clear = clear,
+        )
+    }
+
     fun setMuted(clip: ULong, muted: Boolean) = synchronized(lock) {
         TimelineEdits.setMuted(store, clip.toLong(), muted)
     }
