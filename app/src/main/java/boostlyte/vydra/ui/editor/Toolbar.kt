@@ -17,11 +17,22 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -37,46 +48,144 @@ import boostlyte.vydra.ui.Glyphs
 import boostlyte.vydra.ui.LucideIcons
 import boostlyte.vydra.ui.ToolTile
 import boostlyte.vydra.ui.glyph
+import kotlin.math.roundToInt
 
 /** One tool on the bar. */
 data class Tool(val tag: String, val label: String, val glyph: Glyph, val enabled: Boolean = true, val active: Boolean = false, val onClick: () -> Unit)
+
+internal fun currentToolkitAndTools(ed: EditorController): Pair<ToolkitKind, List<Tool>> {
+    val clip = ed.selectedClip
+    val caption = ed.selectedCaptionInfo
+    val tools = when {
+        ed.submenu == Submenu.AddAudio -> addAudioTools(ed)
+        ed.submenu == Submenu.Files -> filesTools(ed)
+        clip != null && ed.submenu == Submenu.Retime -> retimeTools(ed, clip)
+        clip != null && ed.submenu == Submenu.ClipAudio -> clipAudioTools(ed, clip)
+        clip != null -> clipTools(ed, clip)
+        caption != null -> captionTools(ed, caption.id)
+        else -> addTools(ed)
+    }
+    val kind = ToolkitTutorialCatalog.resolveToolkit(
+        submenu = ed.submenu,
+        clip = clip,
+        hasCaptionSelection = caption != null,
+    )
+    return kind to tools
+}
 
 /**
  * The tool bar under the timeline: what can be added when nothing is selected, the selected
  * clip's tools otherwise, and the submenus some of them open.
  */
 @Composable
-fun EditorToolbar(ed: EditorController, modifier: Modifier = Modifier) {
+fun EditorToolbar(
+    ed: EditorController,
+    modifier: Modifier = Modifier,
+    activeTutorialTag: String? = null,
+    onToolBoundsChanged: (String, Rect) -> Unit = { _, _ -> },
+) {
     val clip = ed.selectedClip
     val caption = ed.selectedCaptionInfo
-    val (back, tools) = when {
-        ed.submenu == Submenu.AddAudio -> Pair({ ed.submenu = Submenu.None }, addAudioTools(ed))
-        ed.submenu == Submenu.Files -> Pair({ ed.submenu = Submenu.None }, filesTools(ed))
-        clip != null && ed.submenu == Submenu.Retime -> Pair({ ed.submenu = Submenu.None }, retimeTools(ed, clip))
-        clip != null && ed.submenu == Submenu.ClipAudio -> Pair({ ed.submenu = Submenu.None }, clipAudioTools(ed, clip))
-        clip != null -> Pair({ ed.select(null) }, clipTools(ed, clip))
-        caption != null -> Pair({ ed.selectedCaption = null }, captionTools(ed, caption.id))
-        else -> Pair(null, addTools(ed))
+    val (_, tools) = currentToolkitAndTools(ed)
+    val back: (() -> Unit)? = when {
+        ed.submenu == Submenu.AddAudio -> { { ed.submenu = Submenu.None } }
+        ed.submenu == Submenu.Files -> { { ed.submenu = Submenu.None } }
+        clip != null && ed.submenu == Submenu.Retime -> { { ed.submenu = Submenu.None } }
+        clip != null && ed.submenu == Submenu.ClipAudio -> { { ed.submenu = Submenu.None } }
+        clip != null -> { { ed.select(null) } }
+        caption != null -> { { ed.selectedCaption = null } }
+        else -> null
     }
     // a submenu's back button goes up a level (a double chevron); a clip's clears the selection
-    ToolRow(tools, back, deep = clip != null && (ed.submenu == Submenu.Retime || ed.submenu == Submenu.ClipAudio), modifier)
+    ToolRow(
+        tools = tools,
+        back = back,
+        deep = clip != null && (ed.submenu == Submenu.Retime || ed.submenu == Submenu.ClipAudio),
+        modifier = modifier,
+        activeTutorialTag = activeTutorialTag,
+        onToolBoundsChanged = onToolBoundsChanged,
+    )
 }
 
 @Composable
-private fun ToolRow(tools: List<Tool>, back: (() -> Unit)?, deep: Boolean, modifier: Modifier) {
-    BoxWithConstraints(modifier.fillMaxWidth().height(FcSize.ToolTile)) {
+private fun ToolRow(
+    tools: List<Tool>,
+    back: (() -> Unit)?,
+    deep: Boolean,
+    modifier: Modifier,
+    activeTutorialTag: String?,
+    onToolBoundsChanged: (String, Rect) -> Unit,
+) {
+    val density = LocalDensity.current
+    val scrollState = rememberScrollState()
+    var rowBounds by remember { mutableStateOf<Rect?>(null) }
+    val tileBounds = remember { mutableStateMapOf<String, Rect>() }
+
+    BoxWithConstraints(
+        modifier
+            .fillMaxWidth()
+            .height(FcSize.ToolTile)
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached) {
+                    val r = coords.boundsInRoot()
+                    if (rowBounds != r) rowBounds = r
+                }
+            },
+    ) {
         // with a back button the tools start clear of it and centre in what is left
         val start = if (back != null) 43.5.dp else 0.dp
         val end = if (back != null) 15.dp else 0.dp
         val fits = FcSize.ToolTile * tools.size <= maxWidth - start - end
+
+        LaunchedEffect(activeTutorialTag, tools.size, fits) {
+            if (!fits && activeTutorialTag != null) {
+                withFrameNanos { }
+                val target = tileBounds[activeTutorialTag]
+                val row = rowBounds
+                if (target != null && row != null && row.width > 1f) {
+                    val startPx = with(density) { start.toPx() }
+                    val endPx = with(density) { end.toPx() }
+                    val padPx = with(density) { 10.dp.toPx() }
+                    val visibleLeft = row.left + startPx + padPx
+                    val visibleRight = row.right - endPx - padPx
+                    if (target.left < visibleLeft || target.right > visibleRight) {
+                        val visibleCenter = (visibleLeft + visibleRight) / 2f
+                        val delta = target.center.x - visibleCenter
+                        val desired = (scrollState.value + delta).roundToInt().coerceIn(0, scrollState.maxValue)
+                        if (desired != scrollState.value) {
+                            scrollState.animateScrollTo(desired)
+                        }
+                    }
+                }
+            }
+        }
+
         Row(
             Modifier
                 .fillMaxWidth()
-                .then(if (fits) Modifier else Modifier.horizontalScroll(rememberScrollState()))
+                .then(if (fits) Modifier else Modifier.horizontalScroll(scrollState))
                 .padding(start = start, end = end),
             horizontalArrangement = if (fits) Arrangement.Center else Arrangement.Start,
         ) {
-            for (t in tools) ToolTile(t.glyph, t.label, t.onClick, enabled = t.enabled, active = t.active, tag = t.tag)
+            for (t in tools) {
+                ToolTile(
+                    glyph = t.glyph,
+                    label = t.label,
+                    onClick = t.onClick,
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        if (coords.isAttached) {
+                            val r = coords.boundsInRoot()
+                            if (tileBounds[t.tag] != r) {
+                                tileBounds[t.tag] = r
+                                onToolBoundsChanged(t.tag, r)
+                            }
+                        }
+                    },
+                    enabled = t.enabled,
+                    active = t.active,
+                    tag = t.tag,
+                )
+            }
         }
         if (back != null) {
             Box(

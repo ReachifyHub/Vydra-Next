@@ -55,17 +55,21 @@ import boostlyte.vydra.engine.Engine
 import boostlyte.vydra.engine.ModelDownloads
 import boostlyte.vydra.engine.ProjectEntry
 import boostlyte.vydra.engine.Projects
+import boostlyte.vydra.engine.runSuspendCatching
 import boostlyte.vydra.engine.toBitmap
 import boostlyte.vydra.engine.userMessage
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** A tool's panel. */
@@ -195,6 +199,9 @@ class EditorController(
     /** Non-exported framing & safe-zone overlay guide shown over the preview monitor. */
     var safeZone by mutableStateOf(SafeZoneMode.OFF)
         private set
+    /** Active contextual spotlight tutorial for the current toolbar toolkit, if showing. */
+    var activeTutorial by mutableStateOf<ActiveToolkitTutorial?>(null)
+        private set
 
     fun cycleSafeZone() {
         val w = timeline?.width?.toInt() ?: 1080
@@ -208,11 +215,54 @@ class EditorController(
         }
     }
 
+    fun maybeStartToolkitTutorial(kind: ToolkitKind, tools: List<Tool>) {
+        if (activeTutorial != null || busy != null || panel != null || showAudioLibrary || gesture || playing) return
+        if (tools.isEmpty()) return
+        val ctx = projects.appContext
+        if (ToolkitTutorialPrefs.isSeen(ctx, kind)) return
+        val steps = ToolkitTutorialCatalog.buildSteps(tools)
+        if (steps.isEmpty()) return
+        ToolkitTutorialPrefs.markSeen(ctx, kind)
+        activeTutorial = ActiveToolkitTutorial(kind = kind, steps = steps, index = 0)
+    }
+
+    fun replayToolkitTutorial(kind: ToolkitKind, tools: List<Tool>) {
+        if (busy != null || tools.isEmpty()) return
+        stop()
+        panel = null
+        showAudioLibrary = false
+        val steps = ToolkitTutorialCatalog.buildSteps(tools)
+        if (steps.isEmpty()) return
+        ToolkitTutorialPrefs.markSeen(projects.appContext, kind)
+        activeTutorial = ActiveToolkitTutorial(kind = kind, steps = steps, index = 0)
+    }
+
+    fun prevTutorialStep() {
+        val cur = activeTutorial ?: return
+        if (!cur.isFirst) {
+            activeTutorial = cur.copy(index = cur.index - 1)
+        }
+    }
+
+    fun nextTutorialStep() {
+        val cur = activeTutorial ?: return
+        if (cur.isLast) {
+            activeTutorial = null
+        } else {
+            activeTutorial = cur.copy(index = cur.index + 1)
+        }
+    }
+
+    fun dismissTutorial() {
+        activeTutorial = null
+    }
+
     val media = MediaCache(engine, scope)
     private var renderer: Renderer? = null
     private val player = Player()
     private var playJob: Job? = null
     private var saveJob: Job? = null
+    private val saveMutex = kotlinx.coroutines.sync.Mutex()
     private var proxyJob: Job? = null
     private val proxyDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val proxyMutex = kotlinx.coroutines.sync.Mutex()
@@ -312,14 +362,14 @@ class EditorController(
     }
 
     private suspend fun newRenderer() {
-        val r = runCatching { engine.command { renderer() } }.getOrNull() ?: return
+        val r = runSuspendCatching { engine.command { renderer() } }.getOrNull() ?: return
         renderer = r
         media.renderer = r
     }
 
     /** Re-read the timeline after an edit; a new revision gets a new renderer and a save. */
     suspend fun refresh() {
-        val t = runCatching { engine.command { timeline() } }.getOrNull() ?: return
+        val t = runSuspendCatching { engine.command { timeline() } }.getOrNull() ?: return
         val changed = t.revision != timeline?.revision
         timeline = t
         // an edit that shortens the video past the playhead brings it back to the end
@@ -342,21 +392,29 @@ class EditorController(
 
     /** Save the project file and its listing now. */
     suspend fun save() {
-        saveJob?.cancel()
+        val currentJob = currentCoroutineContext()[Job]
+        val pending = saveJob
+        if (pending != null && pending !== currentJob) {
+            pending.cancel()
+        }
         saveJob = null
-        val t = timeline ?: return
-        if (t.revision.toLong() == lastSaved) return
-        val path = project.projectFile.absolutePath
-        runCatching { engine.command { saveProject(path) } }.onFailure { host.tell(it.userMessage) }.onSuccess {
-            lastSaved = t.revision.toLong()
-            val p = project.copy(duration = t.duration, width = t.width.toInt(), height = t.height.toInt(), opened = System.currentTimeMillis())
-            project = p
-            withContext(Dispatchers.IO) { projects.write(p) }
-            val now = System.currentTimeMillis()
-            if (now - lastPoster > 20_000 || !p.poster.isFile) {
-                lastPoster = now
-                savePoster()
-            }
+        saveMutex.withLock {
+            val t = timeline ?: return
+            if (t.revision.toLong() == lastSaved) return
+            val path = project.projectFile.absolutePath
+            runSuspendCatching { engine.command { saveProject(path) } }
+                .onFailure { host.tell(it.userMessage) }
+                .onSuccess {
+                    lastSaved = t.revision.toLong()
+                    val p = project.copy(duration = t.duration, width = t.width.toInt(), height = t.height.toInt(), opened = System.currentTimeMillis())
+                    project = p
+                    withContext(Dispatchers.IO) { projects.write(p) }
+                    val now = System.currentTimeMillis()
+                    if (now - lastPoster > 20_000 || !p.poster.isFile) {
+                        lastPoster = now
+                        savePoster()
+                    }
+                }
         }
     }
 
@@ -493,6 +551,8 @@ class EditorController(
         scope.launch {
             try {
                 engine.command { block() }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -505,6 +565,8 @@ class EditorController(
         scope.launch {
             try {
                 engine.command { block() }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -709,6 +771,8 @@ class EditorController(
                 }
                 refresh()
                 save()
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             } finally {
@@ -736,6 +800,8 @@ class EditorController(
                     withContext(Dispatchers.IO) { boostlyte.vydra.core.RenderCaches.prewarmAudio(listOf(path), 48_000) }
                     refresh()
                     save()
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
                     host.tell(e.userMessage)
                 } finally {
@@ -878,6 +944,8 @@ class EditorController(
                 val cid = engine.command { addSticker(stickerId, color) }
                 refresh()
                 panel = Panel.StickerPicker(cid)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -893,6 +961,8 @@ class EditorController(
                 engine.command { addAdjustmentClip() }
                 refresh()
                 panel = Panel.Adjust
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -941,6 +1011,8 @@ class EditorController(
                     refresh()
                     host.tell("Added ${markers.size} beat markers.")
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             } finally {
@@ -962,6 +1034,8 @@ class EditorController(
                 save()
                 val segLabel = if (res.duckedSegments == 1) "1 voice cue" else "${res.duckedSegments} voice cues"
                 host.tell("Auto-ducked under $segLabel.")
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -969,7 +1043,7 @@ class EditorController(
     }
 
     suspend fun analyzeClipSilence(clipId: ULong, preset: SilencePreset): Result<SilenceAnalysis> =
-        runCatching { engine.command { analyzeSilence(clipId, preset) } }
+        runSuspendCatching { engine.command { analyzeSilence(clipId, preset) } }
 
     fun removeClipSilence(preset: SilencePreset) {
         val c = selectedClip ?: return
@@ -982,6 +1056,8 @@ class EditorController(
                 val sec = "%.1fs".format(res.savedTicks.toDouble() / boostlyte.vydra.core.TPS.toDouble())
                 host.tell("Removed ${res.pausesRemoved} pause${if (res.pausesRemoved == 1) "" else "s"} • Saved $sec.")
                 panel = null
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -999,6 +1075,8 @@ class EditorController(
                     if (clear) "Cleared motion on $n clip${if (n == 1) "" else "s"}."
                     else "Applied varied Ken Burns motion to $n clip${if (n == 1) "" else "s"}.",
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -1016,6 +1094,8 @@ class EditorController(
                     if (clear) "Cleared main track transitions."
                     else "Added ${res.transitionsCount} seamless transition${if (res.transitionsCount == 1) "" else "s"}.",
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -1041,6 +1121,8 @@ class EditorController(
                     if (clear) "Cleared punch-in zoom keyframes."
                     else "Added $count retention zoom keyframes.",
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -1066,6 +1148,8 @@ class EditorController(
                 refresh()
                 save()
                 if (def != null) host.tell("Added ${def.name}")
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -1078,6 +1162,8 @@ class EditorController(
         scope.launch {
             try {
                 engine.command { setTransition(from, to, preset, seconds, all) }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -1091,6 +1177,8 @@ class EditorController(
         scope.launch {
             try {
                 engine.command { setTransitionDuration(id, seconds) }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }
@@ -1100,7 +1188,7 @@ class EditorController(
         }
     }
 
-    suspend fun maxTransition(from: ULong?, to: ULong?): Double = runCatching { engine.command { maxTransition(from, to) } }.getOrDefault(5.0)
+    suspend fun maxTransition(from: ULong?, to: ULong?): Double = runSuspendCatching { engine.command { maxTransition(from, to) } }.getOrDefault(5.0)
 
     fun trim(clip: ULong, head: Boolean, delta: Long) = edit { trim(clip, head, delta) }
     fun reorder(clip: ULong, index: Int) = edit { reorder(clip, index.toUInt()) }
@@ -1154,7 +1242,7 @@ class EditorController(
         tier: KokoroModelTier = KokoroModelTier.FAST,
         cancel: boostlyte.vydra.core.CancelToken? = null,
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             OfflineKokoroTts.generateVoiceSampleWav(
                 voiceId = voice.id,
                 cacheDir = kokoroPreviewCacheDir(),
@@ -1173,7 +1261,7 @@ class EditorController(
         cancel: boostlyte.vydra.core.CancelToken? = null,
         onChunkProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             OfflineKokoroTts.generatePreviewWav(
                 voiceId = voice.id,
                 sampleText = sampleText,
@@ -1188,7 +1276,7 @@ class EditorController(
     }
 
     suspend fun speechSettings(clip: ULong): SpeechSettings? =
-        runCatching { engine.command { speechSettings(clip) } }.getOrNull()
+        runSuspendCatching { engine.command { speechSettings(clip) } }.getOrNull()
 
     /**
      * Generate 100% offline chunked Kokoro neural TTS WAV (or reuse an already-previewed WAV matching
@@ -1227,6 +1315,9 @@ class EditorController(
             }
             refresh()
             TtsOutcome.Success
+        } catch (ce: CancellationException) {
+            runCatching { outFile.delete() }
+            throw ce
         } catch (e: Exception) {
             runCatching { outFile.delete() }
             val msg = e.userMessage
@@ -1338,6 +1429,8 @@ class EditorController(
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 if (!captionCancelled) {
                     captionError = e.userMessage
@@ -1363,7 +1456,7 @@ class EditorController(
     }
 
     suspend fun previewAutoAssemble(sceneMap: String): AutoAssemblePreview? =
-        runCatching { engine.command { previewAutoAssemble(sceneMap) } }.getOrNull()
+        runSuspendCatching { engine.command { previewAutoAssemble(sceneMap) } }.getOrNull()
 
     suspend fun runAutoAssemble(
         sceneMap: String,
@@ -1378,13 +1471,15 @@ class EditorController(
             refresh()
             save()
             result
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             host.tell(e.userMessage)
             null
         }
     }
 
-    suspend fun captionLook(): CaptionLook? = runCatching { engine.command { captionLook() } }.getOrNull()
+    suspend fun captionLook(): CaptionLook? = runSuspendCatching { engine.command { captionLook() } }.getOrNull()
 
     fun setCaptionLook(look: CaptionLook, merge: Boolean) = quickEdit { setCaptionLook(look, merge) }
 
@@ -1489,6 +1584,8 @@ class EditorController(
                     }
                     ids.firstOrNull()?.let(onAdded)
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 host.tell(e.userMessage)
             }

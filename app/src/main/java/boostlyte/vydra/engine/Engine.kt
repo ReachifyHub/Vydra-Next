@@ -5,6 +5,7 @@ import boostlyte.vydra.core.Frame
 import boostlyte.vydra.core.MobileException
 import boostlyte.vydra.core.MobileSession
 import java.nio.ByteBuffer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,11 +28,25 @@ class Engine(val session: MobileSession) {
     suspend fun <T> command(block: MobileSession.() -> T): T = withContext(commands) { session.block() }
 }
 
+/** Like [runCatching], but always rethrows [CancellationException] so structured concurrency stays intact. */
+inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (ce: CancellationException) {
+    throw ce
+} catch (t: Throwable) {
+    Result.failure(t)
+}
+
 /** A message for the user from anything the engine (or the system) threw. */
 val Throwable.userMessage: String
     get() = when (this) {
+        is CancellationException -> "Cancelled."
         is MobileException -> message?.takeIf { it.isNotBlank() } ?: "Something went wrong."
-        else -> message?.takeIf { it.isNotBlank() && !it.contains("Exception") } ?: "Something went wrong."
+        else -> message?.takeIf {
+            it.isNotBlank() &&
+                !it.contains("Exception") &&
+                !it.endsWith("was cancelled")
+        } ?: "Something went wrong."
     }
 
 /** A frame's pixels as a new bitmap. */

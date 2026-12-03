@@ -261,6 +261,7 @@ class SupabaseService(context: Context) {
                 SupabaseAuthResult.Error(parseErrorMessage(res.body, res.code))
             }
         }.getOrElse { ex ->
+            if (ex is CancellationException) throw ex
             SupabaseAuthResult.Error(ex.message ?: "Sign in failed. Check your connection.")
         }
     }
@@ -306,6 +307,7 @@ class SupabaseService(context: Context) {
                 SupabaseAuthResult.Error(parseErrorMessage(res.body, res.code))
             }
         }.getOrElse { ex ->
+            if (ex is CancellationException) throw ex
             SupabaseAuthResult.Error(ex.message ?: "Sign up failed. Check your connection.")
         }
     }
@@ -351,6 +353,7 @@ class SupabaseService(context: Context) {
                 else -> SupabaseProfileResult.Error(parseErrorMessage(res.body, res.code))
             }
         }.getOrElse { ex ->
+            if (ex is CancellationException) throw ex
             SupabaseProfileResult.Error(ex.message ?: "Failed to load profile.")
         }
     }
@@ -435,6 +438,7 @@ class SupabaseService(context: Context) {
                 else -> SupabaseProfileResult.Error(parseErrorMessage(res.body, res.code))
             }
         }.getOrElse { ex ->
+            if (ex is CancellationException) throw ex
             SupabaseProfileResult.Error(ex.message ?: "Failed to update display name.")
         }
     }
@@ -472,6 +476,7 @@ class SupabaseService(context: Context) {
                 VoiceCatalogResult.Error(parseErrorMessage(res.body, res.code))
             }
         }.getOrElse { ex ->
+            if (ex is CancellationException) throw ex
             VoiceCatalogResult.Error(ex.message ?: "Failed to load voices.")
         }
     }
@@ -648,6 +653,7 @@ class SupabaseService(context: Context) {
                 contentType = declaredMime ?: httpMime,
             )
         }.getOrElse { ex ->
+            if (ex is CancellationException) throw ex
             VoicePreviewResult.Error(ex.message ?: "Failed to load voice preview.")
         }
     }
@@ -733,6 +739,7 @@ class SupabaseService(context: Context) {
                 }
             }
         }.getOrElse { ex ->
+            if (ex is CancellationException) throw ex
             TtsGenerateResult.Error(ex.message ?: "Failed to generate speech.")
         }
     }
@@ -805,6 +812,7 @@ class SupabaseService(context: Context) {
 
         val preparedResult = prepareAudioForCaptionUpload(audioPathOrUri, mimeHint)
         val prepared = preparedResult.getOrElse { ex ->
+            if (ex is CancellationException) throw ex
             val msg = ex.message ?: "Audio URI could not be read."
             logCaptionDiagnostic(
                 level = Log.ERROR,

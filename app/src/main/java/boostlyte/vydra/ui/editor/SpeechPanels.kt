@@ -100,6 +100,7 @@ import boostlyte.vydra.ui.ToolPanel
 import boostlyte.vydra.ui.glyph
 import java.io.File
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -968,40 +969,40 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
         sampleLoadingVoiceId = v.id
         val tier = selectedTier
         sampleJob = scope.launch {
-            val res = ed.generateVoiceSample(voice = v, tier = tier, cancel = token)
-            if (token.isCancelled()) {
-                if (sampleLoadingVoiceId == v.id) sampleLoadingVoiceId = null
-                return@launch
-            }
-            sampleLoadingVoiceId = null
-            res.fold(
-                onSuccess = { file ->
-                    cachedSampleIds = cachedSampleIds + v.id
-                    activePlaybackKind = PreviewPlaybackKind.VOICE_SAMPLE
-                    activePlaybackVoiceId = v.id
-                    activePlaybackVoiceName = v.displayName
-                    player.loadAndPlay(
-                        file = file,
-                        onFinished = {
-                            if (activePlaybackKind == PreviewPlaybackKind.VOICE_SAMPLE && activePlaybackVoiceId == v.id) {
-                                activePlaybackKind = null
-                                activePlaybackVoiceId = null
-                            }
-                        },
-                        onError = { msg ->
+            try {
+                val res = ed.generateVoiceSample(voice = v, tier = tier, cancel = token)
+                if (token.isCancelled()) return@launch
+                res.fold(
+                    onSuccess = { file ->
+                        cachedSampleIds = cachedSampleIds + v.id
+                        activePlaybackKind = PreviewPlaybackKind.VOICE_SAMPLE
+                        activePlaybackVoiceId = v.id
+                        activePlaybackVoiceName = v.displayName
+                        player.loadAndPlay(
+                            file = file,
+                            onFinished = {
+                                if (activePlaybackKind == PreviewPlaybackKind.VOICE_SAMPLE && activePlaybackVoiceId == v.id) {
+                                    activePlaybackKind = null
+                                    activePlaybackVoiceId = null
+                                }
+                            },
+                            onError = { msg ->
+                                ttsError = msg
+                                ed.showMessage(msg)
+                            },
+                        )
+                    },
+                    onFailure = { ex ->
+                        if (ex !is CancellationException && !token.isCancelled()) {
+                            val msg = ex.userMessage
                             ttsError = msg
                             ed.showMessage(msg)
-                        },
-                    )
-                },
-                onFailure = { ex ->
-                    if (!token.isCancelled()) {
-                        val msg = ex.userMessage
-                        ttsError = msg
-                        ed.showMessage(msg)
-                    }
-                },
-            )
+                        }
+                    },
+                )
+            } finally {
+                if (sampleLoadingVoiceId == v.id) sampleLoadingVoiceId = null
+            }
         }
     }
 
@@ -1046,57 +1047,60 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
         val voiceObj = selectedVoice
         val tier = selectedTier
         previewJob = scope.launch {
-            val res = ed.generateOfflineVoicePreview(
-                voice = voiceObj,
-                sampleText = text,
-                pace = pace,
-                pitch = pitch,
-                tier = tier,
-                cancel = token,
-                onChunkProgress = { done, total ->
-                    chunkDone = done
-                    chunkTotal = total
-                },
-            )
-            previewBusy = false
-            if (token.isCancelled()) return@launch
-            res.fold(
-                onSuccess = { file ->
-                    val durMs = withContext(Dispatchers.IO) {
-                        val meta = runCatching { WavParser.parseMetadata(file) }.getOrNull()
-                        ((meta?.durationSec ?: 0.0) * 1000.0).toLong().coerceAtLeast(500L)
-                    }
-                    preparedPreview = PreparedPreviewAudio(
-                        signature = sig,
-                        file = file,
-                        durationMs = durMs,
-                        voiceName = voiceObj.displayName,
-                        isFullScript = true,
-                    )
-                    activePlaybackKind = PreviewPlaybackKind.SCRIPT_PREVIEW
-                    activePlaybackVoiceId = voiceObj.id
-                    activePlaybackVoiceName = voiceObj.displayName
-                    player.loadAndPlay(
-                        file = file,
-                        onFinished = {
-                            if (activePlaybackKind == PreviewPlaybackKind.SCRIPT_PREVIEW) {
-                                activePlaybackKind = null
-                            }
-                        },
-                        onError = { msg ->
+            try {
+                val res = ed.generateOfflineVoicePreview(
+                    voice = voiceObj,
+                    sampleText = text,
+                    pace = pace,
+                    pitch = pitch,
+                    tier = tier,
+                    cancel = token,
+                    onChunkProgress = { done, total ->
+                        chunkDone = done
+                        chunkTotal = total
+                    },
+                )
+                if (token.isCancelled()) return@launch
+                res.fold(
+                    onSuccess = { file ->
+                        val durMs = withContext(Dispatchers.IO) {
+                            val meta = runCatching { WavParser.parseMetadata(file) }.getOrNull()
+                            ((meta?.durationSec ?: 0.0) * 1000.0).toLong().coerceAtLeast(500L)
+                        }
+                        preparedPreview = PreparedPreviewAudio(
+                            signature = sig,
+                            file = file,
+                            durationMs = durMs,
+                            voiceName = voiceObj.displayName,
+                            isFullScript = true,
+                        )
+                        activePlaybackKind = PreviewPlaybackKind.SCRIPT_PREVIEW
+                        activePlaybackVoiceId = voiceObj.id
+                        activePlaybackVoiceName = voiceObj.displayName
+                        player.loadAndPlay(
+                            file = file,
+                            onFinished = {
+                                if (activePlaybackKind == PreviewPlaybackKind.SCRIPT_PREVIEW) {
+                                    activePlaybackKind = null
+                                }
+                            },
+                            onError = { msg ->
+                                ttsError = msg
+                                ed.showMessage(msg)
+                            },
+                        )
+                    },
+                    onFailure = { ex ->
+                        if (ex !is CancellationException && !token.isCancelled()) {
+                            val msg = ex.userMessage
                             ttsError = msg
                             ed.showMessage(msg)
-                        },
-                    )
-                },
-                onFailure = { ex ->
-                    if (!token.isCancelled()) {
-                        val msg = ex.userMessage
-                        ttsError = msg
-                        ed.showMessage(msg)
-                    }
-                },
-            )
+                        }
+                    },
+                )
+            } finally {
+                previewBusy = false
+            }
         }
     }
 
@@ -1180,26 +1184,24 @@ fun SpeechPanel(ed: EditorController, panel: Panel.Speech, close: () -> Unit, mo
                             generatingTts = true
                             val reusableFile = matchingScriptPreview?.file
                             scope.launch {
-                                when (
-                                    val outcome = ed.generateAndAddSpeech(
-                                        clip = panel.clip,
-                                        st = settings(),
-                                        tier = selectedTier,
-                                        cachedPreviewWav = reusableFile,
-                                        onChunkProgress = { done, total ->
-                                            chunkDone = done
-                                            chunkTotal = total
-                                        },
-                                    )
-                                ) {
-                                    TtsOutcome.Success -> {
-                                        generatingTts = false
-                                        close()
+                                try {
+                                    when (
+                                        val outcome = ed.generateAndAddSpeech(
+                                            clip = panel.clip,
+                                            st = settings(),
+                                            tier = selectedTier,
+                                            cachedPreviewWav = reusableFile,
+                                            onChunkProgress = { done, total ->
+                                                chunkDone = done
+                                                chunkTotal = total
+                                            },
+                                        )
+                                    ) {
+                                        TtsOutcome.Success -> close()
+                                        is TtsOutcome.Error -> ttsError = outcome.message
                                     }
-                                    is TtsOutcome.Error -> {
-                                        generatingTts = false
-                                        ttsError = outcome.message
-                                    }
+                                } finally {
+                                    generatingTts = false
                                 }
                             }
                         },

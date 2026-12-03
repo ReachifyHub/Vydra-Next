@@ -53,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -71,7 +73,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -95,6 +99,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** The editor: preview, transport, timeline and tools, stacked or side by side. */
@@ -102,6 +107,7 @@ import kotlinx.coroutines.launch
 fun EditorScreen(ed: EditorController) {
     BackHandler {
         when {
+            ed.activeTutorial != null -> ed.dismissTutorial()
             ed.showAudioLibrary -> ed.showAudioLibrary = false
             ed.panel != null -> ed.panel = null
             ed.submenu != Submenu.None -> ed.submenu = Submenu.None
@@ -109,15 +115,61 @@ fun EditorScreen(ed: EditorController) {
             else -> ed.closeEditor()
         }
     }
+
+    val (toolkitKind, visibleTools) = currentToolkitAndTools(ed)
+    var rootOffset by remember { mutableStateOf(Offset.Zero) }
+    val toolBoundsInRoot = remember { mutableStateMapOf<String, Rect>() }
+
+    LaunchedEffect(
+        toolkitKind,
+        visibleTools.size,
+        ed.timeline == null,
+        ed.busy,
+        ed.panel,
+        ed.showAudioLibrary,
+        ed.gesture,
+        ed.playing,
+    ) {
+        val active = ed.activeTutorial
+        if (active != null && (active.kind != toolkitKind || ed.panel != null || ed.showAudioLibrary || ed.busy != null)) {
+            ed.dismissTutorial()
+        }
+        if (ed.timeline != null && ed.busy == null && ed.panel == null && !ed.showAudioLibrary && !ed.gesture && !ed.playing) {
+            delay(240)
+            ed.maybeStartToolkitTutorial(toolkitKind, visibleTools)
+        }
+    }
+
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .background(Fc.Black)
             .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.navigationBars).only(WindowInsetsSides.Horizontal))
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached) rootOffset = coords.positionInRoot()
+            }
             .testTag("screen_editor"),
     ) {
-        if (maxWidth >= 600.dp && maxWidth > maxHeight) SideBySide(ed) else Stacked(ed)
+        val activeTag = ed.activeTutorial?.current?.tag
+        val onBoundsChanged: (String, Rect) -> Unit = { tag, rect -> toolBoundsInRoot[tag] = rect }
+        if (maxWidth >= 600.dp && maxWidth > maxHeight) {
+            SideBySide(ed, activeTutorialTag = activeTag, onToolBoundsChanged = onBoundsChanged)
+        } else {
+            Stacked(ed, activeTutorialTag = activeTag, onToolBoundsChanged = onBoundsChanged)
+        }
         if (ed.showAudioLibrary) AudioLibrarySheet(ed)
+        ed.activeTutorial?.let { tutorial ->
+            val targetRect = tutorial.current?.tag?.let { tag ->
+                toolBoundsInRoot[tag]?.translate(-rootOffset)
+            }
+            EditorTutorialOverlay(
+                tutorial = tutorial,
+                targetRect = targetRect,
+                onPrev = { ed.prevTutorialStep() },
+                onNext = { ed.nextTutorialStep() },
+                onSkip = { ed.dismissTutorial() },
+            )
+        }
         ed.busy?.let { BusyOverlay(it, ed.busyProgress) }
     }
 }
@@ -146,7 +198,11 @@ private fun BusyOverlay(text: String, progress: Float?) {
 }
 
 @Composable
-private fun Stacked(ed: EditorController) {
+private fun Stacked(
+    ed: EditorController,
+    activeTutorialTag: String?,
+    onToolBoundsChanged: (String, Rect) -> Unit,
+) {
     val density = LocalDensity.current
     val panel = ed.panel
     val textInput = panel as? Panel.TextInput
@@ -182,7 +238,11 @@ private fun Stacked(ed: EditorController) {
             showPanel -> EditorPanel(ed, panel!!)
             textInput != null -> TextInputStrip(ed, textInput)
             else -> {
-                EditorToolbar(ed)
+                EditorToolbar(
+                    ed = ed,
+                    activeTutorialTag = activeTutorialTag,
+                    onToolBoundsChanged = onToolBoundsChanged,
+                )
                 Spacer(Modifier.fillMaxWidth().windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
@@ -190,7 +250,11 @@ private fun Stacked(ed: EditorController) {
 }
 
 @Composable
-private fun SideBySide(ed: EditorController) {
+private fun SideBySide(
+    ed: EditorController,
+    activeTutorialTag: String?,
+    onToolBoundsChanged: (String, Rect) -> Unit,
+) {
     val density = LocalDensity.current
     val panel = ed.panel
     val textInput = panel as? Panel.TextInput
@@ -241,7 +305,11 @@ private fun SideBySide(ed: EditorController) {
                     }
                     textInput != null -> TextInputStrip(ed, textInput)
                     else -> {
-                        EditorToolbar(ed)
+                        EditorToolbar(
+                            ed = ed,
+                            activeTutorialTag = activeTutorialTag,
+                            onToolBoundsChanged = onToolBoundsChanged,
+                        )
                         Spacer(Modifier.fillMaxWidth().windowInsetsBottomHeight(WindowInsets.navigationBars))
                     }
                 }
@@ -268,13 +336,23 @@ private fun TopBar(ed: EditorController, sideBySide: Boolean) {
             )
             FcIconButton(LucideIcons.Undo2.glyph(), "Undo", { ed.undo() }, enabled = st?.canUndo == true, modifier = Modifier.testTag("editor_top_bar_undo_button"))
             FcIconButton(LucideIcons.Redo2.glyph(), "Redo", { ed.redo() }, enabled = st?.canRedo == true, modifier = Modifier.testTag("editor_top_bar_redo_button"))
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(4.dp))
         }
+        val (currentKind, currentTools) = currentToolkitAndTools(ed)
+        FcIconButton(
+            glyph = LucideIcons.CircleHelp.glyph(),
+            description = "Toolkit tutorial",
+            onClick = { ed.replayToolkitTutorial(currentKind, currentTools) },
+            size = if (sideBySide) FcSize.TopButton else 48.dp,
+            iconSize = 22.dp,
+            tint = if (ed.activeTutorial != null) Fc.AccentLight else Fc.Icon,
+            modifier = Modifier.testTag("editor_help_button"),
+        )
         FcIconButton(
             glyph = LucideIcons.SquareDashed.glyph(),
             description = "Safe zone guides: ${ed.safeZone.label}",
             onClick = { ed.cycleSafeZone() },
-            size = 48.dp,
+            size = if (sideBySide) FcSize.TopButton else 48.dp,
             iconSize = 22.dp,
             tint = if (ed.safeZone != SafeZoneMode.OFF) Fc.AccentLight else Fc.Icon,
             modifier = Modifier.testTag("editor_safe_zone_button"),

@@ -37,11 +37,13 @@ import boostlyte.vydra.core.trimMemory
 import boostlyte.vydra.engine.Engine
 import boostlyte.vydra.engine.ProjectEntry
 import boostlyte.vydra.engine.Projects
+import boostlyte.vydra.engine.runSuspendCatching
 import boostlyte.vydra.engine.userMessage
 import boostlyte.vydra.ui.editor.EditorController
 import boostlyte.vydra.ui.editor.EditorHost
 import boostlyte.vydra.ui.editor.PickKind
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -641,6 +643,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
             ed.load(fresh)
             editor = ed
             screen = Screen.Editor
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (ex: Exception) {
             tell(ex.userMessage)
         } finally {
@@ -669,7 +673,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
 
     fun duplicate(p: ProjectEntry) {
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { projects.duplicate(p) } }.onFailure { tell(it.userMessage) }
+            runSuspendCatching { withContext(Dispatchers.IO) { projects.duplicate(p) } }.onFailure { tell(it.userMessage) }
             refreshProjects()
         }
     }
@@ -736,6 +740,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), EditorHost {
                     exportPhase = ExportPhase.Running((st.progress * 0.95).toFloat())
                     delay(250)
                 }
+            } catch (ce: CancellationException) {
+                out.delete()
+                throw ce
             } catch (e: Exception) {
                 out.delete()
                 exportPhase = ExportPhase.Failed(e.userMessage)
